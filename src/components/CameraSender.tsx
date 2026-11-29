@@ -4,7 +4,7 @@ import { CameraStream, isCameraStreamCancelled } from '../services/cameraStream'
 import type { CameraStreamState } from '../services/cameraStream'
 
 export type CameraSenderHandle = {
-  prepare: () => Promise<void>
+  prepare: (preferredLabel?: string) => Promise<void>
   start: () => Promise<void>
   stop: () => void
   isRunning: () => boolean
@@ -19,6 +19,7 @@ type Props = {
   onLocalDetections?: (faces: [number, number, number, number][], frameWh: [number, number], timestamp: number | null) => void
   onStream?: (stream: MediaStream | null) => void
   onStateChange?: (state: CameraStreamState) => void
+  onDeviceSelect?: () => void
   active?: boolean
   showControls?: boolean
   disabled?: boolean
@@ -38,6 +39,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   onLocalDetections,
   onStream,
   onStateChange,
+  onDeviceSelect,
   active,
   showControls = true,
   disabled = false,
@@ -55,12 +57,23 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   const running = connectionState === 'sending'
   const connecting = connectionState === 'connecting'
 
-  const prepareCamera = useCallback(async () => {
-    const deviceId = activeDeviceId || devices[0]?.deviceId
+  const prepareCamera = useCallback(async (preferredLabel?: string) => {
+    let deviceId = activeDeviceId || devices[0]?.deviceId
+    if (preferredLabel) {
+      const available = await navigator.mediaDevices?.enumerateDevices().catch(() => devices)
+      const matching = (available ?? devices).filter(
+        device => device.kind === 'videoinput' && device.label.trim() === preferredLabel
+      )
+      if (matching.length !== 1 || !matching[0].deviceId) {
+        throw new Error(`Не удалось однозначно найти камеру «${preferredLabel}». Выберите камеру в списке и повторите запуск.`)
+      }
+      deviceId = matching[0].deviceId
+    }
     if (!deviceId) throw new Error('Нет доступных камер')
     await openDevice(deviceId)
+    if (deviceId !== activeDeviceId) setActiveDeviceId(deviceId)
     setLocalError('')
-  }, [activeDeviceId, devices, openDevice])
+  }, [activeDeviceId, devices, openDevice, setActiveDeviceId])
 
   const captureFrame = useCallback(async (socket: WebSocket, signal: AbortSignal) => {
     const video = videoRef.current
@@ -167,6 +180,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   }), [controller, prepareCamera])
 
   const handleDeviceChange = (deviceId: string) => {
+    onDeviceSelect?.()
     if (deviceId) setActiveDeviceId(deviceId)
     else closeStream()
     setLocalError('')

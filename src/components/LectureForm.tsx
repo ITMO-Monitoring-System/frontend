@@ -1,0 +1,344 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import axios from 'axios'
+import {
+  createLecture, listDepartments, listGroupsByDepartment, listSubjects, updateLecture,
+} from '../services/api'
+import type { Department, Group, Lecture, Subject } from '../types'
+import { lectureDraftKey, lectureFormValues, readLectureDraft, type LectureFormValues } from '../utils/lectureForm'
+import { summarizeLectureGroups, toggleLectureGroup } from '../utils/lectureGroupSelection'
+import { localDateTimeToISO } from '../utils/localDateTime'
+
+async function loadOptions<T>(fetchPage: (offset: number) => Promise<T[]>) {
+  const items: T[] = []
+  for (;;) {
+    const page = await fetchPage(items.length)
+    items.push(...page)
+    if (page.length < 200) return items
+  }
+}
+
+type Props = {
+  lecture?: Lecture
+  teacherIsu: string
+  onClose: () => void
+  onSaved: (lecture: Lecture) => void
+}
+
+type Options = { departments: Department[]; subjects: Subject[] }
+type GroupOptions = Partial<Record<number, Group[] | 'error'>>
+
+export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: Props) {
+  const draftKey = lectureDraftKey(teacherIsu, lecture?.id)
+  const [initial] = useState(() => lectureFormValues(lecture))
+  const [restored] = useState(() => {
+    try {
+      return { values: readLectureDraft(window.localStorage, draftKey), failed: false }
+    } catch {
+      return { values: null, failed: true }
+    }
+  })
+  const [form, setForm] = useState(restored.values ?? initial)
+  const [storageFailed, setStorageFailed] = useState(restored.failed)
+  const [options, setOptions] = useState<Options>()
+  const [optionError, setOptionError] = useState(false)
+  const [optionAttempt, setOptionAttempt] = useState(0)
+  const [groupOptions, setGroupOptions] = useState<GroupOptions>({})
+  const pendingGroups = useRef(new Set<number>())
+  const mounted = useRef(false)
+  const [expandedIds, setExpandedIds] = useState<number[]>(form.departmentIds)
+  const [streamQuery, setStreamQuery] = useState('')
+  const [cameraLabels, setCameraLabels] = useState<string[]>([])
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const dialog = useRef<HTMLDialogElement>(null)
+  const groupsByDepartment = Object.fromEntries(
+    Object.entries(groupOptions).filter((entry): entry is [string, Group[]] => Array.isArray(entry[1]))
+  )
+  const selected = summarizeLectureGroups(form.departmentIds, groupsByDepartment, form.groupOverrides)
+  const selectedGroupIds = new Set(selected.groupIds)
+  const dirty = JSON.stringify(form) !== JSON.stringify(initial)
+
+  useEffect(() => {
+    const element = dialog.current
+    element?.showModal()
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      element?.close()
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    void Promise.all([
+      loadOptions(async offset => (await listDepartments({ limit: 200, offset })).data.departments),
+      loadOptions(async offset => (await listSubjects({ limit: 200, offset })).data),
+    ]).then(([departments, subjects]) => {
+      if (!cancelled) setOptions({ departments, subjects })
+    }).catch(() => {
+      if (!cancelled) setOptionError(true)
+    })
+    return () => { cancelled = true }
+  }, [optionAttempt])
+
+  useEffect(() => {
+    let cancelled = false
+    const refresh = () => {
+      void navigator.mediaDevices?.enumerateDevices().then(devices => {
+        if (cancelled) return
+        setCameraLabels([...new Set(devices
+          .filter(device => device.kind === 'videoinput' && device.label)
+          .map(device => device.label))])
+      }).catch(() => {})
+    }
+    refresh()
+    navigator.mediaDevices?.addEventListener('devicechange', refresh)
+    return () => {
+      cancelled = true
+      navigator.mediaDevices?.removeEventListener('devicechange', refresh)
+    }
+  }, [])
+
+  const departments = options?.departments
+  useEffect(() => {
+    if (!departments) return
+    const available = new Set(departments.map(department => department.id))
+    for (const id of new Set([...expandedIds, ...form.departmentIds])) {
+      if (!available.has(id) || groupOptions[id] !== undefined || pendingGroups.current.has(id)) continue
+      pendingGroups.current.add(id)
+      void listGroupsByDepartment(id).then(({ data }) => {
+        if (mounted.current) setGroupOptions(previous => ({ ...previous, [id]: data ?? [] }))
+      }).catch(() => {
+        if (mounted.current) setGroupOptions(previous => ({ ...previous, [id]: 'error' }))
+      }).finally(() => pendingGroups.current.delete(id))
+    }
+  }, [departments, expandedIds, form.departmentIds, groupOptions])
+
+  const change = (values: LectureFormValues) => {
+    setForm(values)
+    setError('')
+    try {
+      if (JSON.stringify(values) === JSON.stringify(initial)) window.localStorage.removeItem(draftKey)
+      else window.localStorage.setItem(draftKey, JSON.stringify(values))
+      setStorageFailed(false)
+    } catch {
+      setStorageFailed(true)
+    }
+  }
+
+  const pickGroups = (departmentId: number, codes?: string[]) => {
+    const departmentIds = form.departmentIds.filter(id => id !== departmentId)
+    const groupOverrides = { ...form.groupOverrides }
+    delete groupOverrides[departmentId]
+    if (codes?.length !== 0) {
+      departmentIds.push(departmentId)
+      if (codes) groupOverrides[departmentId] = codes
+    }
+    change({ ...form, departmentIds, groupOverrides })
+  }
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (saving || !options) return
+    if (!options.subjects.some(subject => String(subject.id) === form.subject)) {
+      setError('Выберите доступный предмет.')
+      return
+    }
+    let date: string
+    try {
+      date = lecture && form.date === initial.date ? lecture.date : localDateTimeToISO(form.date)
+    } catch {
+      setError('Укажите корректные дату и время начала.')
+      return
+    }
+    const duration = Number(form.duration)
+    if (!/^\d+$/.test(form.duration) || duration < 1 || duration > 1440) {
+      setError('Укажите длительность от 1 до 1440 минут.')
+      return
+    }
+    if (!selected.complete) {
+      setError('Дождитесь загрузки выбранных групп или повторите загрузку.')
+      return
+    }
+    if (!selected.groupIds.length) {
+      setError('Выберите хотя бы одну группу или целый поток.')
+      return
+    }
+    setSaving(true)
+    setError('')
+    try {
+      const payload = {
+        date,
+        duration_minutes: duration,
+        subject_id: Number(form.subject),
+        group_ids: selected.groupIds,
+        room: form.room.trim(),
+        camera: form.camera.trim(),
+      }
+      const { data } = lecture ? await updateLecture(lecture.id, payload) : await createLecture(payload)
+      try { window.localStorage.removeItem(draftKey) } catch { /* Storage may be unavailable. */ }
+      onSaved(data)
+    } catch (err) {
+      const message = axios.isAxiosError<{ error?: string }>(err) && (err.response?.status ?? 500) < 500
+        ? err.response?.data?.error
+        : undefined
+      setError(message || 'Не удалось сохранить лекцию. Повторите попытку.')
+    } finally {
+      if (mounted.current) setSaving(false)
+    }
+  }
+
+  const unavailableDepartments = options
+    ? form.departmentIds.filter(id => !options.departments.some(department => department.id === id))
+    : []
+  const search = streamQuery.trim().toLocaleLowerCase('ru')
+  const visibleDepartments = options?.departments.filter(department =>
+    `${department.code} ${department.name}`.toLocaleLowerCase('ru').includes(search)
+  )
+
+  return (
+    <dialog
+      className="modal-content lecture-form-dialog"
+      ref={dialog}
+      aria-labelledby="lecture-form-title"
+      onCancel={event => {
+        event.preventDefault()
+        if (!saving) onClose()
+      }}
+    >
+      <header className="modal-header">
+        <h3 id="lecture-form-title">{lecture ? 'Редактировать лекцию' : 'Создать лекцию'}</h3>
+        <button className="modal-close" type="button" aria-label="Закрыть" disabled={saving} onClick={onClose}>×</button>
+      </header>
+      <form className="modal-body" onSubmit={submit} noValidate>
+        {optionError ? (
+          <p role="alert">
+            Не удалось загрузить предметы и потоки.{' '}
+            <button className="selection-retry" type="button" onClick={() => {
+              setOptionError(false)
+              setOptionAttempt(previous => previous + 1)
+            }}>Повторить</button>
+          </p>
+        ) : !options && <p role="status">Загрузка предметов и потоков…</p>}
+        <fieldset className="lecture-form-fields" disabled={saving}>
+          <label className="form-group lecture-form-wide">
+            Предмет
+            <select className="form-input" required value={form.subject} disabled={!options} onChange={e => change({ ...form, subject: e.target.value })}>
+              <option value="">Выберите предмет</option>
+              {options?.subjects.map(subject => <option key={subject.id} value={subject.id}>{subject.name}</option>)}
+            </select>
+          </label>
+          <label className="form-group">
+            Дата и время начала
+            <input className="form-input" type="datetime-local" required value={form.date} onChange={e => change({ ...form, date: e.target.value })} />
+          </label>
+          <label className="form-group">
+            Длительность, мин
+            <input className="form-input" type="number" min={1} max={1440} required value={form.duration} onChange={e => change({ ...form, duration: e.target.value })} />
+          </label>
+          <label className="form-group">
+            Аудитория (необязательно)
+            <input className="form-input" maxLength={120} value={form.room} placeholder="Корпус и номер" onChange={e => change({ ...form, room: e.target.value })} />
+          </label>
+          <label className="form-group">
+            Камера (необязательно)
+            <input className="form-input" maxLength={120} list="lecture-camera-options" value={form.camera} placeholder="Название камеры" onChange={e => change({ ...form, camera: e.target.value })} />
+            <datalist id="lecture-camera-options">
+              {cameraLabels.map(label => <option key={label} value={label} />)}
+            </datalist>
+          </label>
+          <section className="lecture-form-wide" aria-labelledby="lecture-groups-title">
+            <h4 id="lecture-groups-title">Потоки и группы</h4>
+            <p>Откройте направление, чтобы выбрать весь поток или отдельные группы.</p>
+            {!!options?.departments.length && (
+              <label className="form-group">
+                Поиск потока
+                <input className="form-input" type="search" value={streamQuery} placeholder="Код или название направления" onChange={e => setStreamQuery(e.target.value)} />
+              </label>
+            )}
+            {visibleDepartments?.length === 0 && <p>{search ? 'Потоки не найдены.' : 'Доступных направлений нет.'}</p>}
+            {unavailableDepartments.map(id => (
+              <p key={id} role="alert">
+                Одно из выбранных направлений больше недоступно.{' '}
+                <button className="selection-retry" type="button" onClick={() => pickGroups(id, [])}>Убрать из выбора</button>
+              </p>
+            ))}
+            <div className="lecture-form-departments">
+              {visibleDepartments?.map(department => {
+                const id = department.id
+                const groups = groupOptions[id]
+                const active = form.departmentIds.includes(id)
+                return (
+                  <details
+                    className="lecture-form-department"
+                    key={id}
+                    open={expandedIds.includes(id)}
+                    onToggle={event => {
+                      const open = event.currentTarget.open
+                      setExpandedIds(previous => previous.includes(id) === open
+                        ? previous
+                        : open ? [...previous, id] : previous.filter(value => value !== id))
+                    }}
+                  >
+                    <summary>{department.code} · {department.name}{active && ' · выбрано'}</summary>
+                    {groups === 'error' ? (
+                      <button className="selection-retry" type="button" onClick={() => {
+                        setGroupOptions(previous => ({ ...previous, [id]: undefined }))
+                      }}>Не удалось загрузить группы. Повторить</button>
+                    ) : groups === undefined ? (
+                      <span className="selection-empty">Загрузка групп…</span>
+                    ) : groups.length === 0 ? (
+                      <span className="selection-empty">В направлении нет групп</span>
+                    ) : (
+                      <div className="lecture-form-group-options">
+                        <label className="selection-option">
+                          <input
+                            type="checkbox"
+                            checked={groups.every(group => selectedGroupIds.has(group.code))}
+                            onChange={event => pickGroups(id, event.target.checked ? undefined : [])}
+                          />
+                          Весь поток
+                        </label>
+                        {groups.map(group => (
+                          <label className="selection-option" key={group.code}>
+                            <input
+                              type="checkbox"
+                              checked={selectedGroupIds.has(group.code)}
+                              onChange={() => pickGroups(id, toggleLectureGroup(groups, active ? form.groupOverrides[id] : [], group.code))}
+                            />
+                            {group.name || group.code}
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                    {active && (groups === 'error' || groups?.length === 0) && (
+                      <button className="selection-retry" type="button" onClick={() => pickGroups(id, [])}>Убрать из выбора</button>
+                    )}
+                  </details>
+                )
+              })}
+            </div>
+            <p role="status">
+              Групп выбрано: {selected.groupIds.length} · Студентов: {selected.complete ? selected.studentCount ?? '—' : '—'}
+            </p>
+          </section>
+        </fieldset>
+        {storageFailed ? (
+          <p role="status">Браузер не дал сохранить черновик.</p>
+        ) : dirty && (
+          <p role="status">{form === restored.values ? 'Черновик восстановлен из браузера.' : 'Черновик сохранён в браузере.'}</p>
+        )}
+        {error && <p className="lecture-form-error" role="alert">{error}</p>}
+        <div className="modal-actions">
+          {dirty && (
+            <button className="btn" type="button" disabled={saving} onClick={() => change(initial)}>Сбросить черновик</button>
+          )}
+          <button className="btn" type="button" disabled={saving} onClick={onClose}>Закрыть</button>
+          <button className="btn primary" type="submit" disabled={saving || !options}>
+            {saving ? 'Сохранение…' : lecture ? 'Сохранить лекцию' : 'Создать лекцию'}
+          </button>
+        </div>
+      </form>
+    </dialog>
+  )
+}

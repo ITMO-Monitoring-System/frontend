@@ -1,12 +1,12 @@
-import { localDateTimeToISO } from '../utils/localDateTime'
 import { useEffect, useRef, useState, useContext, useCallback } from 'react'
 import { AuthContext } from '../contexts/AuthContext'
-import { lectureStatus, type Detection, type Lecture, type Department, type Group, type Subject } from '../types'
+import { lectureStatus, type Detection, type Lecture } from '../types'
 import { exportAttendanceToXlsx, exportSessionsToXlsx } from '../utils/exportXlsx'
 import './lecture.css'
 import axios from 'axios'
 import { AuthTokenStorage } from '../services/authToken'
 import TeacherLectureList from './TeacherLectureList'
+import LectureForm from './LectureForm'
 import { waitForLectureStatus } from '../utils/lectureStatusSync'
 import TeacherAnalytics from './TeacherAnalytics'
 import CameraSender from './CameraSender'
@@ -14,15 +14,8 @@ import type { CameraSenderHandle } from './CameraSender'
 import type { CameraStreamState } from '../services/cameraStream'
 import { addObservation, presenceLabel } from '../utils/lecturePresence'
 import type { ObservationHistory } from '../utils/lecturePresence'
-import { summarizeLectureGroups, toggleLectureGroup } from '../utils/lectureGroupSelection'
-import {
-  listDepartments,
-  listGroupsByDepartment,
-  listSubjects,
-  listLecturesByTeacher,
-  createLecture,
-  updateLecture,
-} from '../services/api'
+import { lectureDraftKey } from '../utils/lectureForm'
+import { deleteLecture, listLecturesByTeacher } from '../services/api'
 
 const trimTrailingSlash = (value: string) => value.replace(/\/$/, '')
 const toWsOrigin = (value: string) => {
@@ -74,15 +67,6 @@ function fmtMs(ms: number) {
   return `${ss}s`
 }
 
-async function loadOptions<T>(fetchPage: (offset: number) => Promise<T[]>) {
-  const items: T[] = []
-  for (;;) {
-    const page = await fetchPage(items.length)
-    items.push(...page)
-    if (page.length < 200) return items
-  }
-}
-
 type AttendanceEntry = {
   isu: string
   name?: string
@@ -126,10 +110,10 @@ export default function LectureView() {
 
   const [lectures, setLectures] = useState<Lecture[]>([])
   const [selectedLectureId, setSelectedLectureId] = useState<number | ''>('')
-  const [showCreateModal, setShowCreateModal] = useState(false)
-  const [saving, setSaving] = useState(false)
-  const [formError, setFormError] = useState('')
-  const [editing, setEditing] = useState<Lecture | null>(null)
+  const [form, setForm] = useState<{ lecture?: Lecture } | null>(null)
+  const [deletingId, setDeletingId] = useState<number | null>(null)
+  const [deleteError, setDeleteError] = useState('')
+  const [cameraOverrideFor, setCameraOverrideFor] = useState<number | null>(null)
   const [catalogOpen, setCatalogOpen] = useState(true)
   const [listError, setListError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -139,18 +123,6 @@ export default function LectureView() {
   const [syncingLectureId, setSyncingLectureId] = useState<number | null>(null)
   const [statusSyncError, setStatusSyncError] = useState('')
   const teacherIsu = String(user?.isu ?? user?.id ?? '')
-  const [newLectureDate, setNewLectureDate] = useState('')
-  const [newSubjectId, setNewSubjectId] = useState('')
-  const [groupOverrides, setGroupOverrides] = useState<Partial<Record<number, string[]>>>({})
-  const [availableSubjects, setAvailableSubjects] = useState<Subject[]>([])
-  const [availableDepartments, setAvailableDepartments] = useState<Department[]>([])
-  const [selectedDepartmentIds, setSelectedDepartmentIds] = useState<number[]>([])
-  const [groupsByDepartment, setGroupsByDepartment] = useState<Partial<Record<number, Group[]>>>({})
-  const [failedDepartmentIds, setFailedDepartmentIds] = useState<number[]>([])
-  const { groupIds: newGroupIds, studentCount, complete: groupsReady } = summarizeLectureGroups(
-    selectedDepartmentIds, groupsByDepartment, groupOverrides,
-  )
-  const selectedGroupIds = new Set(newGroupIds)
   const [showAnalyticsModal, setShowAnalyticsModal] = useState(false)
 
   const subscriptionsRef = useRef<Set<number>>(new Set())
@@ -234,38 +206,6 @@ export default function LectureView() {
   }, [detections, localFaces, hasFrame])
 
   useEffect(() => {
-    if (!showCreateModal) return
-    const missing = selectedDepartmentIds.filter(
-      id => groupsByDepartment[id] === undefined && !failedDepartmentIds.includes(id)
-    )
-    if (missing.length === 0) return
-
-    let cancelled = false
-    Promise.all(missing.map(async id => {
-      try {
-        const res = await listGroupsByDepartment(id)
-        return { id, groups: res.data || [], failed: false }
-      } catch {
-        return { id, groups: [], failed: true }
-      }
-    })).then(results => {
-      if (cancelled) return
-      setGroupsByDepartment(previous => {
-        const next = { ...previous }
-        results.forEach(({ id, groups, failed }) => {
-          if (!failed) next[id] = groups
-        })
-        return next
-      })
-      setFailedDepartmentIds(previous => [
-        ...new Set([...previous, ...results.filter(result => result.failed).map(result => result.id)]),
-      ])
-    })
-
-    return () => { cancelled = true }
-  }, [showCreateModal, selectedDepartmentIds, groupsByDepartment, failedDepartmentIds])
-
-  useEffect(() => {
     if (activeLectureId === null) return
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
@@ -340,77 +280,33 @@ export default function LectureView() {
     }
   }
 
-  const openLectureForm = async (lecture: Lecture | null = null) => {
-    setFormError('')
-    setEditing(lecture)
-    setAvailableDepartments([])
-    setAvailableSubjects([])
-    setGroupsByDepartment({})
-    setFailedDepartmentIds([])
-    setSelectedDepartmentIds(lecture?.department_ids ?? [])
-    setGroupOverrides(lecture ? Object.fromEntries(lecture.department_ids.map(id => [id, lecture.group_ids])) : {})
-    setNewSubjectId(lecture ? String(lecture.subject_id) : '')
-    const date = lecture && new Date(lecture.date)
-    setNewLectureDate(date ? new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16) : '')
-    setShowCreateModal(true)
-    try {
-      const [departments, subjects] = await Promise.all([
-        loadOptions(async offset => (await listDepartments({ limit: 200, offset })).data.departments),
-        loadOptions(async offset => (await listSubjects({ limit: 200, offset })).data),
-      ])
-      setAvailableDepartments(departments)
-      setAvailableSubjects(subjects)
-    } catch {
-      setFormError('Не удалось загрузить предметы и направления.')
-    }
+  const onLectureSaved = (lecture: Lecture) => {
+    setLectures(previous => [lecture, ...previous.filter(item => item.id !== lecture.id)])
+    setSelectedLectureId(lecture.id)
+    setCameraOverrideFor(previous => previous === lecture.id ? null : previous)
+    setForm(null)
+    void loadTeacherLectures()
   }
 
-  const onDepartmentToggle = (id: number) => {
-    setSelectedDepartmentIds(previous => previous.includes(id)
-      ? previous.filter(selectedId => selectedId !== id)
-      : [...previous, id])
-    setGroupOverrides(previous => ({ ...previous, [id]: undefined }))
-    setFailedDepartmentIds(previous => previous.filter(failedId => failedId !== id))
-  }
-
-  const saveLecture = async () => {
-    if (!groupsReady) return
-    const teacherIsu = (user && (user.isu ?? user.id ?? '')) as string
-    if (!teacherIsu) {
-      alert('ISU преподавателя неизвестен')
-      return
-    }
-    if (!newLectureDate) {
-      alert('Введите дату')
-      return
-    }
-    if (!newSubjectId) {
-      alert('Выберите предмет')
-      return
-    }
-    if (newGroupIds.length === 0) {
-      alert('Выберите хотя бы одну группу')
-      return
-    }
-    setSaving(true)
+  const removeLecture = async (lecture: Lecture) => {
+    if (deletingId !== null || !window.confirm(`Удалить лекцию «${lecture.subject_name}»?`)) return
+    setDeletingId(lecture.id)
+    setDeleteError('')
     try {
-      const payload = {
-        date: localDateTimeToISO(newLectureDate),
-        subject_id: parseInt(newSubjectId, 10),
-        group_ids: newGroupIds,
-        teacher_id: teacherIsu,
-      }
-      const created = editing ? await updateLecture(editing.id, payload) : await createLecture(payload)
-      setLectures(previous => [created.data, ...previous.filter(lecture => lecture.id !== created.data.id)])
-      setSelectedLectureId(created.data.id)
-      setShowCreateModal(false)
-      setNewLectureDate('')
-      setNewSubjectId('')
-      loadTeacherLectures()
-    } catch (err: any) {
-      setFormError(err.response?.data?.error || err.message)
+      await deleteLecture(lecture.id)
+      try { window.localStorage.removeItem(lectureDraftKey(teacherIsu, lecture.id)) } catch { /* Storage may be unavailable. */ }
+      setLectures(previous => previous.filter(item => item.id !== lecture.id))
+      setSelectedLectureId(previous => previous === lecture.id ? '' : previous)
+      setCameraOverrideFor(previous => previous === lecture.id ? null : previous)
+      void loadTeacherLectures()
+    } catch (err) {
+      const message = axios.isAxiosError<{ error?: string }>(err) && (err.response?.status ?? 500) < 500
+        ? err.response?.data?.error
+        : undefined
+      setDeleteError(message || 'Не удалось удалить лекцию. Повторите попытку.')
+      void loadTeacherLectures()
     } finally {
-      setSaving(false)
+      setDeletingId(null)
     }
   }
 
@@ -618,7 +514,10 @@ export default function LectureView() {
       setStatus('starting')
       const sender = cameraSenderRef.current
       if (!sender) throw new Error('Камера ещё не готова к запуску')
-      await sender.prepare()
+      const preferredCamera = cameraOverrideFor === lectureId
+        ? undefined
+        : lectures.find(lecture => lecture.id === lectureId)?.camera
+      await sender.prepare(preferredCamera)
       if (!mountedRef.current) return
       const res = await startLectureFrame(lectureId, { durable: true, auto_delete: false })
       if (!mountedRef.current) return
@@ -760,13 +659,16 @@ export default function LectureView() {
         hidden={!catalogOpen}
         lectures={lectures}
         error={listError}
+        deleteError={deleteError}
         loading={loading}
-        busy={busy}
+        busy={busy || deletingId !== null}
+        deletingId={deletingId}
         activeId={activeLectureId}
         syncingId={syncingLectureId}
         onRetry={() => { void loadTeacherLectures() }}
-        onCreate={() => openLectureForm()}
-        onEdit={openLectureForm}
+        onCreate={() => setForm({})}
+        onEdit={lecture => setForm({ lecture })}
+        onDelete={lecture => { void removeLecture(lecture) }}
         onOpen={openLecture}
         onStart={lecture => {
           openLecture(lecture)
@@ -794,6 +696,9 @@ export default function LectureView() {
                   </p>
                   <p>Направления: {selected.department_codes.join(', ') || '—'}</p>
                   <p>Группы: {selected.group_ids.join(', ') || '—'}</p>
+                  <p>Длительность: {selected.duration_minutes ?? 90} мин</p>
+                  {selected.room && <p>Аудитория: {selected.room}</p>}
+                  {selected.camera && <p>Камера: {selected.camera}</p>}
                 </div>
               )}
             </div>
@@ -808,6 +713,7 @@ export default function LectureView() {
                 onServerEvent={handleServerEvent}
                 onStream={handleStream}
                 onStateChange={handleCameraState}
+                onDeviceSelect={() => setCameraOverrideFor(selected?.id ?? null)}
                 showControls={false}
                 disabled={status === 'starting' || status === 'stopping'}
               />
@@ -887,116 +793,14 @@ export default function LectureView() {
         </aside>
       </div>
 
-      {showCreateModal && (
-        <div className="modal-overlay">
-          <div className="modal-content">
-            <div className="modal-header">
-              <h3>{editing ? 'Редактировать лекцию' : 'Создать лекцию'}</h3>
-              <button className="modal-close" disabled={saving} onClick={() => setShowCreateModal(false)}>×</button>
-            </div>
-
-            <div className="modal-body">
-              {formError && <p role="alert">{formError}</p>}
-              <div className="form-row">
-                <div className="form-group">
-                  <label>Дата и время</label>
-                  <input
-                    type="datetime-local"
-                    className="form-input"
-                    value={newLectureDate}
-                    onChange={e => setNewLectureDate(e.target.value)}
-                  />
-                </div>
-
-                <div className="form-group">
-                  <label>Направления</label>
-                  <div className="selection-list" role="group" aria-label="Направления">
-                    {availableDepartments.map(d => (
-                      <label className="selection-option" key={d.id}>
-                        <input
-                          type="checkbox"
-                          checked={selectedDepartmentIds.includes(d.id)}
-                          disabled={saving}
-                          onChange={() => onDepartmentToggle(d.id)}
-                        />
-                        <span>{d.code} – {d.name}</span>
-                      </label>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="form-group">
-                  <label>Группы · выбрано: {newGroupIds.length}</label>
-                  <div className="selection-list" role="group" aria-label="Группы">
-                    {selectedDepartmentIds.length === 0 && <span className="selection-empty">Выберите направления</span>}
-                    {selectedDepartmentIds.map(departmentId => {
-                      const groups = groupsByDepartment[departmentId]
-                      return (
-                        <div key={departmentId}>
-                          <div className="selection-heading">
-                            {availableDepartments.find(department => department.id === departmentId)?.code}
-                          </div>
-                          {failedDepartmentIds.includes(departmentId) ? (
-                            <button className="selection-retry" type="button" onClick={() => setFailedDepartmentIds(previous => previous.filter(id => id !== departmentId))}>
-                              Не удалось загрузить группы. Повторить
-                            </button>
-                          ) : groups === undefined ? (
-                            <span className="selection-empty">Загрузка групп…</span>
-                          ) : groups.length === 0 ? (
-                            <span className="selection-empty">Групп нет</span>
-                          ) : groups.map(group => (
-                            <label className="selection-option" key={group.code}>
-                              <input
-                                type="checkbox"
-                                checked={selectedGroupIds.has(group.code)}
-                                disabled={saving}
-                                onChange={() => setGroupOverrides(previous => ({
-                                  ...previous,
-                                  [departmentId]: toggleLectureGroup(groups, previous[departmentId], group.code),
-                                }))}
-                              />
-                              <span>{group.name || group.code}</span>
-                            </label>
-                          ))}
-                        </div>
-                      )
-                    })}
-                  </div>
-                  <div role="status">
-                    Студентов: {failedDepartmentIds.length > 0 || studentCount === null
-                      ? 'не удалось подсчитать'
-                      : groupsReady ? studentCount : 'подсчёт…'}
-                  </div>
-                </div>
-
-                <div className="form-group">
-                  <label>Предмет</label>
-                  <select
-                    className="form-input"
-                    value={newSubjectId}
-                    onChange={e => setNewSubjectId(e.target.value)}
-                  >
-                    <option value="">Выберите предмет</option>
-                    {availableSubjects.map(subj => (
-                      <option key={subj.id} value={String(subj.id)}>{subj.name}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="modal-actions">
-                <button className="btn" disabled={saving} onClick={() => setShowCreateModal(false)}>Отмена</button>
-                <button
-                  className="btn primary"
-                  disabled={saving || !availableSubjects.length || !availableDepartments.length || !groupsReady || !newGroupIds.length}
-                  onClick={saveLecture}
-                >
-                  {editing ? 'Сохранить' : 'Создать'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+      {form && teacherIsu && (
+        <LectureForm
+          key={lectureDraftKey(teacherIsu, form.lecture?.id)}
+          teacherIsu={teacherIsu}
+          lecture={form.lecture}
+          onClose={() => setForm(null)}
+          onSaved={onLectureSaved}
+        />
       )}
 
       {showAnalyticsModal && (

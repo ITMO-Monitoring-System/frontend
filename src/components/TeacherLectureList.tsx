@@ -6,13 +6,16 @@ type Props = {
   lectures: Lecture[];
   loading: boolean;
   error: string;
+  deleteError: string;
   busy: boolean;
+  deletingId: number | null;
   activeId: number | null;
   syncingId: number | null;
   onRetry: () => void;
   onCreate: () => void;
   onOpen: (lecture: Lecture) => void;
   onEdit: (lecture: Lecture) => void;
+  onDelete: (lecture: Lecture) => void;
   onStart: (lecture: Lecture) => void;
 };
 
@@ -35,6 +38,8 @@ export default function TeacherLectureList(props: Props) {
       ].join('-');
       const searchable = [
         lecture.subject_name,
+        lecture.room,
+        lecture.camera,
         ...lecture.group_ids,
         ...lecture.department_codes,
         lectureStatus[lecture.status],
@@ -72,7 +77,7 @@ export default function TeacherLectureList(props: Props) {
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Предмет, направление или группа"
+            placeholder="Предмет, группа или аудитория"
           />
         </label>
         <label>
@@ -109,6 +114,7 @@ export default function TeacherLectureList(props: Props) {
           </button>
         </p>
       )}
+      {props.deleteError && <p className="lecture-form-error" role="alert">{props.deleteError}</p>}
       {!rows.length && !props.error && (
         <p role="status">
           {props.loading
@@ -134,6 +140,10 @@ export default function TeacherLectureList(props: Props) {
               })}
             </time>
             <dl>
+              <dt>Длительность</dt>
+              <dd>{lecture.duration_minutes ?? 90} мин</dd>
+              {lecture.room && <><dt>Аудитория</dt><dd>{lecture.room}</dd></>}
+              {lecture.camera && <><dt>Камера</dt><dd>{lecture.camera}</dd></>}
               <dt>Направления</dt>
               <dd>{lecture.department_codes.join(', ') || '—'}</dd>
               <dt>Группы</dt>
@@ -161,7 +171,20 @@ export default function TeacherLectureList(props: Props) {
               >
                 {lecture.status === 'running' ? 'Подключиться' : 'Запустить'}
               </button>
+              <button
+                className="btn lecture-delete"
+                disabled={props.busy || props.syncingId === lecture.id || lecture.status === 'running' || lecture.has_attendance}
+                aria-describedby={lecture.has_attendance ? `lecture-delete-reason-${lecture.id}` : undefined}
+                onClick={() => props.onDelete(lecture)}
+              >
+                {props.deletingId === lecture.id ? 'Удаление…' : 'Удалить'}
+              </button>
             </footer>
+            {lecture.has_attendance && (
+              <p className="lecture-delete-reason" id={`lecture-delete-reason-${lecture.id}`}>
+                Удаление недоступно: есть отметки посещаемости.
+              </p>
+            )}
           </article>
         ))}
       </div>
