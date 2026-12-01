@@ -58,8 +58,14 @@ export const giveBiometricConsent = () =>
 export const revokeBiometricConsent = () =>
   api.delete<{ success: boolean }>('/api/user/consents/biometric')
 
-export const updateProfile = (userId: string, payload: Partial<User>) =>
-  api.put(`/users/${encodeURIComponent(userId)}`, payload)
+export type ProfileFields = {
+  first_name: string
+  last_name: string
+  patronymic?: string | null
+}
+
+export const updateProfile = (payload: ProfileFields) =>
+  api.put<ProfileFields & { isu: string }>('/api/user/me', payload)
 
 export const uploadFace = (userId: string, fileBase64: string) =>
   api.post(`/users/${encodeURIComponent(userId)}/faces`, { fileBase64 })

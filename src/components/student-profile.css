@@ -83,3 +83,144 @@
   .slot{width:104px}
   .slot-thumb,.thumb,.upload-box{width:104px;height:104px}
 }
+
+.student-personal-details {
+  margin-bottom: 12px;
+  padding: clamp(16px, 3vw, 24px);
+  border: 1px solid #e2e8f0;
+  border-radius: var(--radius);
+  background: var(--card);
+}
+
+.student-personal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+}
+
+.student-personal-header > div {
+  min-width: 0;
+}
+
+.student-personal-header h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: #475569;
+}
+
+.student-full-name {
+  margin: 5px 0 0;
+  font-size: clamp(20px, 3.2vw, 26px);
+  font-weight: 700;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.student-personal-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  margin: 14px 0 0;
+  font-size: 14px;
+}
+
+.student-personal-meta > div {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.student-personal-meta dt,
+.student-name-fields small,
+.student-name-unavailable {
+  color: var(--muted);
+}
+
+.student-personal-meta dd {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.student-name-form {
+  margin-top: 18px;
+  padding-top: 18px;
+  border-top: 1px solid #e2e8f0;
+}
+
+.student-name-form fieldset {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.student-name-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.student-name-fields label {
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.student-name-fields small {
+  margin-inline-start: 6px;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.student-name-fields .input {
+  min-height: 44px;
+  border-color: #cbd5e1;
+  font: inherit;
+  font-weight: 400;
+}
+
+.student-personal-details .btn {
+  min-height: 44px;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.student-personal-details :is(.input, .btn):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.student-name-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.student-name-error,
+.student-name-status,
+.student-name-unavailable {
+  margin: 12px 0 0;
+  font-size: 14px;
+}
+
+.student-name-error { color: #991b1b; }
+.student-name-status { color: #166534; }
+
+@media (max-width: 680px) {
+  .student-name-fields {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .student-personal-details .btn {
+    transition: none;
+  }
+}

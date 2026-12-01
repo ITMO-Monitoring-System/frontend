@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Role, User } from '../types'
 import { AuthTokenStorage } from '../services/authToken'
-import { getMe } from '../services/api'
+import { getMe, updateProfile as saveProfile, type ProfileFields } from '../services/api'
 
 type AuthUser = User & {
   isu?: string
@@ -19,6 +19,7 @@ type AuthContextValue = {
   login: (token: string) => Promise<void>
   logout: () => void
   refresh: () => Promise<void>
+  updateProfile: (profile: ProfileFields) => Promise<void>
   loading: boolean
 }
 
@@ -186,9 +187,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     await loadMe(token)
   }, [loadMe, token])
 
+  const updateProfile = useCallback(async (profile: ProfileFields) => {
+    if (!token || AuthTokenStorage.get() !== token) {
+      throw new Error('Session changed')
+    }
+
+    const { data } = await saveProfile(profile)
+    if (!mountedRef.current || AuthTokenStorage.get() !== token) return
+
+    setUser((current) => {
+      if (!current || current.id !== data.isu) return current
+      return {
+        ...current,
+        first_name: data.first_name,
+        last_name: data.last_name,
+        patronymic: data.patronymic ?? undefined,
+        name: buildDisplayName(data.first_name, data.last_name),
+      }
+    })
+  }, [token])
+
   const value = useMemo(
-    () => ({ user, token, login, logout, refresh, loading }),
-    [user, token, login, logout, refresh, loading]
+    () => ({ user, token, login, logout, refresh, updateProfile, loading }),
+    [user, token, login, logout, refresh, updateProfile, loading]
   )
 
   return (
