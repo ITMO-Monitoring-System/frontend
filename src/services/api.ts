@@ -140,8 +140,8 @@ export type LecturePayload = {
 
 export const createLecture = (payload: LecturePayload) => api.post<Lecture>('/api/lectures', payload)
 
-export const updateLecture = (id: number, payload: LecturePayload) =>
-  api.put<Lecture>(`/api/lectures/${id}`, payload)
+export const updateLecture = (id: number, payload: LecturePayload, expectedRevision: number) =>
+  api.put<Lecture>(`/api/lectures/${id}`, { ...payload, expected_revision: expectedRevision })
 
 export const deleteLecture = (id: number) => api.delete<void>(`/api/lectures/${id}`)
 

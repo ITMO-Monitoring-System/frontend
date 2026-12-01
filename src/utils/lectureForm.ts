@@ -10,6 +10,13 @@ export type LectureFormValues = {
   groupOverrides: Partial<Record<number, string[]>>
 }
 
+type LectureDraft = {
+  base: LectureFormValues | null
+  values: LectureFormValues
+}
+
+const lectureFields = ['date', 'duration', 'subject', 'room', 'camera'] as const
+
 export function lectureDraftKey(teacherIsu: string, lectureId?: number) {
   return `lecture-draft:v1:${encodeURIComponent(teacherIsu)}:${lectureId ?? 'new'}`
 }
@@ -33,25 +40,49 @@ export function lectureFormValues(lecture?: Lecture): LectureFormValues {
   }
 }
 
-export function readLectureDraft(storage: Storage, key: string): LectureFormValues | null {
-  const stored = storage.getItem(key)
+function isLectureFormValues(value: unknown): value is LectureFormValues {
+  if (!value || typeof value !== 'object') return false
+  const fields = value as Record<string, unknown>
+  const { departmentIds, groupOverrides } = fields
+  return lectureFields.every(field => typeof fields[field] === 'string') &&
+    Array.isArray(departmentIds) &&
+    departmentIds.every(id => Number.isSafeInteger(id) && id > 0) &&
+    !!groupOverrides && typeof groupOverrides === 'object' && !Array.isArray(groupOverrides) &&
+    Object.values(groupOverrides).every(
+      codes => Array.isArray(codes) && codes.every(code => typeof code === 'string')
+    )
+}
+
+export function readLectureDraft(stored: string | null): LectureDraft | null {
   if (!stored) return null
   try {
-    const values = JSON.parse(stored)
-    if (
-      !values ||
-      !['date', 'duration', 'subject', 'room', 'camera'].every(key => typeof values[key] === 'string') ||
-      !Array.isArray(values.departmentIds) ||
-      !values.departmentIds.every((id: unknown) => Number.isSafeInteger(id) && Number(id) > 0) ||
-      !values.groupOverrides ||
-      typeof values.groupOverrides !== 'object' ||
-      Array.isArray(values.groupOverrides) ||
-      !Object.values(values.groupOverrides).every(
-        codes => Array.isArray(codes) && codes.every(code => typeof code === 'string')
-      )
-    ) return null
-    return values
+    const saved = JSON.parse(stored)
+    if (isLectureFormValues(saved)) return { base: null, values: saved }
+    if (isLectureFormValues(saved?.base) && isLectureFormValues(saved.values)) return saved
+    return null
   } catch {
     return null
   }
+}
+
+export function lectureDraftNeedsReview(draft: LectureDraft, current: LectureFormValues) {
+  return JSON.stringify(draft.base) !== JSON.stringify(current)
+}
+
+export function applyLectureDraft(draft: LectureDraft, current: LectureFormValues): LectureFormValues {
+  const { base, values } = draft
+  if (!base) return values
+
+  const updated = { ...current }
+  for (const field of lectureFields) {
+    if (values[field] !== base[field]) updated[field] = values[field]
+  }
+  if (
+    JSON.stringify(values.departmentIds) !== JSON.stringify(base.departmentIds) ||
+    JSON.stringify(values.groupOverrides) !== JSON.stringify(base.groupOverrides)
+  ) {
+    updated.departmentIds = values.departmentIds
+    updated.groupOverrides = values.groupOverrides
+  }
+  return updated
 }

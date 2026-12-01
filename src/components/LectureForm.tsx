@@ -4,7 +4,9 @@ import {
   createLecture, listDepartments, listGroupsByDepartment, listSubjects, updateLecture,
 } from '../services/api'
 import type { Department, Group, Lecture, Subject } from '../types'
-import { lectureDraftKey, lectureFormValues, readLectureDraft, type LectureFormValues } from '../utils/lectureForm'
+import {
+  applyLectureDraft, lectureDraftKey, lectureDraftNeedsReview, lectureFormValues, readLectureDraft, type LectureFormValues,
+} from '../utils/lectureForm'
 import { summarizeLectureGroups, toggleLectureGroup } from '../utils/lectureGroupSelection'
 import { localDateTimeToISO } from '../utils/localDateTime'
 
@@ -32,12 +34,17 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
   const [initial] = useState(() => lectureFormValues(lecture))
   const [restored] = useState(() => {
     try {
-      return { values: readLectureDraft(window.localStorage, draftKey), failed: false }
+      const stored = window.localStorage.getItem(draftKey)
+      return { draft: readLectureDraft(stored), stored, failed: false }
     } catch {
-      return { values: null, failed: true }
+      return { draft: null, stored: null, failed: true }
     }
   })
-  const [form, setForm] = useState(restored.values ?? initial)
+  const savedDraft = useRef(restored.stored)
+  const [pendingDraft, setPendingDraft] = useState(
+    lecture && restored.draft && lectureDraftNeedsReview(restored.draft, initial) ? restored.draft : null,
+  )
+  const [form, setForm] = useState(pendingDraft ? initial : (restored.draft?.values ?? initial))
   const [storageFailed, setStorageFailed] = useState(restored.failed)
   const [options, setOptions] = useState<Options>()
   const [optionError, setOptionError] = useState(false)
@@ -114,16 +121,45 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
     }
   }, [departments, expandedIds, form.departmentIds, groupOptions])
 
+  const storeDraft = (storage: Storage, values: LectureFormValues) => {
+    const stored = JSON.stringify({ base: initial, values })
+    storage.setItem(draftKey, stored)
+    savedDraft.current = stored
+  }
+
+  const forgetDraft = (storage: Storage) => {
+    if (storage.getItem(draftKey) === savedDraft.current) storage.removeItem(draftKey)
+    savedDraft.current = null
+  }
+
+  const close = () => {
+    if (dirty) {
+      try {
+        const storage = window.localStorage
+        // A save in another tab may have cleared the shared draft while this form was open.
+        if (storage.getItem(draftKey) === null) storeDraft(storage, form)
+      } catch { /* Storage may be unavailable. */ }
+    }
+    onClose()
+  }
+
   const change = (values: LectureFormValues) => {
     setForm(values)
     setError('')
     try {
-      if (JSON.stringify(values) === JSON.stringify(initial)) window.localStorage.removeItem(draftKey)
-      else window.localStorage.setItem(draftKey, JSON.stringify(values))
+      const storage = window.localStorage
+      if (JSON.stringify(values) === JSON.stringify(initial)) forgetDraft(storage)
+      else storeDraft(storage, values)
       setStorageFailed(false)
     } catch {
       setStorageFailed(true)
     }
+  }
+
+  const resolveDraft = (values: LectureFormValues) => {
+    setPendingDraft(null)
+    setExpandedIds(values.departmentIds)
+    change(values)
   }
 
   const pickGroups = (departmentId: number, codes?: string[]) => {
@@ -139,7 +175,7 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (saving || !options) return
+    if (saving || pendingDraft || !options) return
     if (!options.subjects.some(subject => String(subject.id) === form.subject)) {
       setError('Выберите доступный предмет.')
       return
@@ -175,8 +211,8 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
         room: form.room.trim(),
         camera: form.camera.trim(),
       }
-      const { data } = lecture ? await updateLecture(lecture.id, payload) : await createLecture(payload)
-      try { window.localStorage.removeItem(draftKey) } catch { /* Storage may be unavailable. */ }
+      const { data } = lecture ? await updateLecture(lecture.id, payload, lecture.revision) : await createLecture(payload)
+      try { forgetDraft(window.localStorage) } catch { /* Storage may be unavailable. */ }
       onSaved(data)
     } catch (err) {
       const message = axios.isAxiosError<{ error?: string }>(err) && (err.response?.status ?? 500) < 500
@@ -203,12 +239,12 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
       aria-labelledby="lecture-form-title"
       onCancel={event => {
         event.preventDefault()
-        if (!saving) onClose()
+        if (!saving) close()
       }}
     >
       <header className="modal-header">
         <h3 id="lecture-form-title">{lecture ? 'Редактировать лекцию' : 'Создать лекцию'}</h3>
-        <button className="modal-close" type="button" aria-label="Закрыть" disabled={saving} onClick={onClose}>×</button>
+        <button className="modal-close" type="button" aria-label="Закрыть" disabled={saving} onClick={close}>×</button>
       </header>
       <form className="modal-body" onSubmit={submit} noValidate>
         {optionError ? (
@@ -220,7 +256,22 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
             }}>Повторить</button>
           </p>
         ) : !options && <p role="status">Загрузка предметов и потоков…</p>}
-        <fieldset className="lecture-form-fields" disabled={saving}>
+        {pendingDraft && (
+          <div>
+            <p role="alert">
+              {pendingDraft.base
+                ? 'Лекция изменилась после сохранения черновика. Можно перенести свои правки и проверить их перед сохранением.'
+                : 'У черновика нет исходной версии лекции. Если восстановите его, проверьте все поля перед сохранением.'}
+            </p>
+            <button type="button" className="btn" onClick={() => resolveDraft(applyLectureDraft(pendingDraft, initial))}>
+              {pendingDraft.base ? 'Перенести правки из черновика' : 'Восстановить старый черновик'}
+            </button>{' '}
+            <button type="button" className="btn" onClick={() => resolveDraft(initial)}>
+              Удалить черновик
+            </button>
+          </div>
+        )}
+        <fieldset className="lecture-form-fields" disabled={saving || pendingDraft !== null}>
           <label className="form-group lecture-form-wide">
             Предмет
             <select className="form-input" required value={form.subject} disabled={!options} onChange={e => change({ ...form, subject: e.target.value })}>
@@ -326,15 +377,15 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
         {storageFailed ? (
           <p role="status">Браузер не дал сохранить черновик.</p>
         ) : dirty && (
-          <p role="status">{form === restored.values ? 'Черновик восстановлен из браузера.' : 'Черновик сохранён в браузере.'}</p>
+          <p role="status">{form === restored.draft?.values ? 'Черновик восстановлен из браузера.' : 'Черновик сохранён в браузере.'}</p>
         )}
         {error && <p className="lecture-form-error" role="alert">{error}</p>}
         <div className="modal-actions">
           {dirty && (
             <button className="btn" type="button" disabled={saving} onClick={() => change(initial)}>Сбросить черновик</button>
           )}
-          <button className="btn" type="button" disabled={saving} onClick={onClose}>Закрыть</button>
-          <button className="btn primary" type="submit" disabled={saving || !options}>
+          <button className="btn" type="button" disabled={saving} onClick={close}>Закрыть</button>
+          <button className="btn primary" type="submit" disabled={saving || pendingDraft !== null || !options}>
             {saving ? 'Сохранение…' : lecture ? 'Сохранить лекцию' : 'Создать лекцию'}
           </button>
         </div>

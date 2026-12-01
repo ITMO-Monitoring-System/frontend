@@ -57,6 +57,7 @@ export type Lecture = {
   room: string
   camera: string
   has_attendance: boolean
+  revision: number
   id: number
   subject_id: number
   teacher_id: string

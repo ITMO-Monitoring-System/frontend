@@ -798,7 +798,10 @@ export default function LectureView() {
           key={lectureDraftKey(teacherIsu, form.lecture?.id)}
           teacherIsu={teacherIsu}
           lecture={form.lecture}
-          onClose={() => setForm(null)}
+          onClose={() => {
+            setForm(null)
+            if (form.lecture) void loadTeacherLectures()
+          }}
           onSaved={onLectureSaved}
         />
       )}
