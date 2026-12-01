@@ -99,10 +99,11 @@ export const createUser = (payload: {
   group_code?: string
 }) => api.post('/api/user/admin/create', payload)
 
-export const addRole = (payload: {
-  isu: string
-  role: string
-}) => api.post('/api/user/admin/roles', payload)
+export const getUserRoles = (isu: string) =>
+  api.get<{ isu: string; roles: string[] | null }>('/api/user/roles', { params: { isu } })
+
+export const addUserRoles = (isu: string, roles: string[]) =>
+  api.post<{ isu: string; roles: string[] }>('/api/user/admin/roles', { isu, roles })
 
 export const listUsers = (params?: { limit?: number; offset?: number; role?: string }) =>
   api.get<{ users: Array<{ isu: string; first_name: string; last_name: string; roles: string[] }> }>('/api/users', { params })

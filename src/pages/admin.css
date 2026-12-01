@@ -120,6 +120,72 @@
   line-height: 1.6;
   margin: 8px 0 18px;
 }
+.admin-role-assignment {
+  scroll-margin-top: 82px;
+}
+.admin-role-assignment:focus-visible {
+  outline: 2px solid #a5b4fc;
+  outline-offset: 3px;
+}
+.admin-role-editor {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid #e2e8f0;
+}
+.admin-role-target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  margin: 0 0 12px;
+}
+.admin-role-target span,
+.admin-role-editor legend,
+.admin-role-save span {
+  color: #475569;
+  font-size: 13px;
+}
+.admin-role-editor legend {
+  margin-bottom: 8px;
+}
+.admin-role-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr));
+  gap: 8px;
+}
+.admin-page .admin-role-option {
+  flex-direction: row;
+  align-items: center;
+  min-height: 48px;
+  padding: 8px 12px;
+  border: 1px solid #d9e0ea;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.admin-role-option:has(input:checked:not(:disabled)) {
+  border-color: #a5b4fc;
+  background: #eef2ff;
+}
+.admin-role-option:has(input:disabled) {
+  background: #f8fafc;
+  cursor: default;
+}
+.admin-role-option input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: none;
+  accent-color: #4f46e5;
+}
+.admin-role-option small {
+  display: block;
+  margin-top: 2px;
+  color: #64748b;
+}
+.admin-role-save,
+.admin-notice.admin-role-notice {
+  margin-top: 12px;
+}
 .admin-page fieldset {
   border: 0;
   padding: 0;
