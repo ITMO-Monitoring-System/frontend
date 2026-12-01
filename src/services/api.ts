@@ -140,6 +140,14 @@ export const deleteDepartment = (id: number) =>
 export const createGroup = (payload: { code: string; department_id: number }) =>
   api.post<{ code: string; department_id: number }>('/api/groups', payload)
 
+export type BulkCreateGroupsResult = {
+  created: Group[]
+  skipped: { code: string; reason: string }[]
+}
+
+export const bulkCreateGroups = (payload: { department_id: number; codes: string[] }) =>
+  api.post<BulkCreateGroupsResult>('/api/groups/bulk', payload)
+
 export const deleteGroup = (code: string) =>
   api.delete(`/api/groups/${encodeURIComponent(code)}`)
 
