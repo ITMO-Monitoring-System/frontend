@@ -3,6 +3,7 @@ import { AuthContext } from '../contexts/AuthContext';
 import * as api from '../services/api';
 import type { Department, Group, Subject } from '../types';
 import { apiError } from '../utils/apiError';
+import AdminSubjectRow from './AdminSubjectRow';
 import './admin.css';
 
 type Section = 'users' | 'departments' | 'groups' | 'subjects';
@@ -47,7 +48,10 @@ function useResource<T>(loader: () => Promise<T>, refresh: number, initial: T) {
     // The initial empty value is used only when the loader or refresh key changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loader, refresh]);
-  return state;
+  const updateData = (update: (data: T) => T) => {
+    setState((current) => ({ ...current, data: update(current.data) }));
+  };
+  return { ...state, updateData };
 }
 
 function LoadState({ loading, error, empty }: { loading: boolean; error: string; empty: boolean }) {
@@ -96,6 +100,7 @@ export default function AdminPanel() {
   const [bindGroup, setBindGroup] = useState('');
   const [bindIsu, setBindIsu] = useState('');
   const [subjectName, setSubjectName] = useState('');
+  const [editingSubjectId, setEditingSubjectId] = useState<number | null>(null);
 
   useEffect(() => {
     if (editingDept !== null) deptCodeRef.current?.focus();
@@ -185,8 +190,20 @@ export default function AdminPanel() {
     setDeptForm({ code: '', name: '', alias: '' });
   };
   const switchSection = (value: Section) => {
+    if (value !== section) setEditingSubjectId(null);
     setSection(value);
     setNotice(null);
+  };
+  const renameSubject = async (id: number, name: string) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const { data } = await api.updateSubject(id, name);
+      subjects.updateData((current) => current.map((subject) => (subject.id === id ? data : subject)));
+      setNotice({ text: 'Название предмета сохранено', error: false });
+    } finally {
+      setBusy(false);
+    }
   };
   const deptOptions = departments.data.map((d) => (
     <option key={d.id} value={d.id}>
@@ -235,7 +252,7 @@ export default function AdminPanel() {
             <button
               className="admin-btn"
               type="button"
-              disabled={busy}
+              disabled={busy || editingSubjectId !== null}
               onClick={() => setRefresh((v) => v + 1)}
             >
               Обновить
@@ -915,7 +932,7 @@ export default function AdminPanel() {
                     )
                   }
                 >
-                  <fieldset className="admin-inline-form" disabled={busy}>
+                  <fieldset className="admin-inline-form" disabled={busy || editingSubjectId !== null}>
                     <label>
                       Название предмета
                       <input
@@ -938,7 +955,7 @@ export default function AdminPanel() {
                 <LoadState {...subjects} empty={!subjects.data.length} />
                 {!subjects.loading && !subjects.error && subjects.data.length > 0 && (
                   <div className="admin-table-scroll">
-                    <table className="admin-table">
+                    <table className="admin-table admin-subject-table">
                       <thead>
                         <tr>
                           <th>Название</th>
@@ -946,23 +963,24 @@ export default function AdminPanel() {
                         </tr>
                       </thead>
                       <tbody>
-                        {subjects.data.map((s) => (
-                          <tr key={s.id}>
-                            <td>{s.name}</td>
-                            <td>
-                              <button
-                                className="admin-btn danger small"
-                                disabled={busy}
-                                type="button"
-                                onClick={() => {
-                                  if (confirm(`Удалить предмет «${s.name}»?`))
-                                    void run(() => api.deleteSubject(s.id), 'Предмет удалён');
-                                }}
-                              >
-                                Удалить
-                              </button>
-                            </td>
-                          </tr>
+                        {subjects.data.map((subject) => (
+                          <AdminSubjectRow
+                            key={subject.id}
+                            subject={subject}
+                            editing={editingSubjectId === subject.id}
+                            actionsDisabled={busy || editingSubjectId !== null}
+                            saving={busy}
+                            onEdit={() => {
+                              setNotice(null);
+                              setEditingSubjectId(subject.id);
+                            }}
+                            onClose={() => setEditingSubjectId(null)}
+                            onSave={renameSubject}
+                            onDelete={() => {
+                              if (confirm(`Удалить предмет «${subject.name}»?`))
+                                void run(() => api.deleteSubject(subject.id), 'Предмет удалён');
+                            }}
+                          />
                         ))}
                       </tbody>
                     </table>

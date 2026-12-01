@@ -220,6 +220,9 @@ export const listSubjects = (params?: { limit?: number; offset?: number }) =>
 export const createSubject = (payload: { name: string }) =>
   api.post<Subject>('/api/subjects', payload)
 
+export const updateSubject = (id: number, name: string) =>
+  api.put<Subject>(`/api/subjects/${encodeURIComponent(String(id))}`, { name })
+
 export const deleteSubject = (id: number) =>
   api.delete(`/api/subjects/${encodeURIComponent(String(id))}`)
 
