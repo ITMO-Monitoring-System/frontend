@@ -294,6 +294,36 @@
 .admin-table tbody tr:hover {
   background: #fafbff;
 }
+.admin-subject-table {
+  table-layout: fixed;
+}
+.admin-subject-table th:last-child {
+  width: 230px;
+}
+.admin-subject-table .admin-subject-editing {
+  background: #f5f7ff;
+}
+.admin-subject-editing > td {
+  box-shadow: inset 3px 0 #818cf8;
+}
+.admin-subject-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px 14px;
+}
+.admin-subject-form .admin-actions {
+  justify-content: flex-end;
+}
+.admin-subject-form input[aria-invalid='true'] {
+  border-color: #e11d48;
+}
+.admin-subject-error {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: #9f1239;
+  font-size: 13px;
+}
 .admin-code {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -397,6 +427,15 @@
   .admin-inline-form {
     flex-direction: column;
     align-items: stretch;
+  }
+  .admin-subject-table th:last-child {
+    width: 140px;
+  }
+  .admin-subject-table .admin-btn {
+    min-height: 40px;
+  }
+  .admin-subject-form {
+    grid-template-columns: 1fr;
   }
   .admin-nav button {
     padding: 10px;
