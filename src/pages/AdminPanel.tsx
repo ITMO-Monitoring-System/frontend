@@ -3,6 +3,7 @@ import { AuthContext } from '../contexts/AuthContext';
 import * as api from '../services/api';
 import type { Department, Group, Subject } from '../types';
 import { apiError } from '../utils/apiError';
+import AdminBulkGroupForm from './AdminBulkGroupForm';
 import AdminRoleAssignment from './AdminRoleAssignment';
 import AdminSubjectRow from './AdminSubjectRow';
 import './admin.css';
@@ -95,6 +96,7 @@ export default function AdminPanel() {
   const [editingDept, setEditingDept] = useState<number | null>(null);
   const deptCodeRef = useRef<HTMLInputElement>(null);
   const [deptForm, setDeptForm] = useState({ code: '', name: '', alias: '' });
+  const [groupMode, setGroupMode] = useState<'single' | 'bulk'>('single');
   const [groupDept, setGroupDept] = useState('');
   const [groupCode, setGroupCode] = useState('');
   const [bindDept, setBindDept] = useState('');
@@ -206,11 +208,39 @@ export default function AdminPanel() {
       setBusy(false);
     }
   };
+  const createGroups = async (codes: string[]) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const { data } = await api.bulkCreateGroups({ department_id: Number(groupDept), codes });
+      return data;
+    } finally {
+      setRefresh((value) => value + 1);
+      setBusy(false);
+    }
+  };
   const deptOptions = departments.data.map((d) => (
     <option key={d.id} value={d.id}>
       {d.code} — {d.name}
     </option>
   ));
+  const groupDepartment = departments.data.find(
+    (department) => String(department.id) === groupDept
+  );
+  const groupDepartmentField = (
+    <label>
+      Направление
+      <select
+        required
+        value={groupDept}
+        disabled={departments.loading || !!departments.error}
+        onChange={(event) => setGroupDept(event.target.value)}
+      >
+        <option value="">Выберите направление</option>
+        {deptOptions}
+      </select>
+    </label>
+  );
   const current = sections.find((s) => s.id === section)!;
   const isStudent = roles.includes('student');
 
@@ -733,52 +763,79 @@ export default function AdminPanel() {
           {section === 'groups' && (
             <>
               <section className="admin-card">
-                <h3>Новая группа</h3>
-                <form
-                  onSubmit={(e) =>
-                    submit(
-                      e,
-                      async () => {
-                        await api.createGroup({
-                          code: groupCode.trim(),
-                          department_id: Number(groupDept),
-                        });
-                        setGroupCode('');
-                      },
-                      'Группа создана'
-                    )
+                <div className="admin-group-heading">
+                  <h3>Создание групп</h3>
+                  <div
+                    className="admin-group-modes"
+                    role="group"
+                    aria-label="Способ создания групп"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={groupMode === 'single'}
+                      disabled={busy}
+                      onClick={() => setGroupMode('single')}
+                    >
+                      Одна группа
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={groupMode === 'bulk'}
+                      disabled={busy}
+                      onClick={() => {
+                        setGroupMode('bulk');
+                        setNotice(null);
+                      }}
+                    >
+                      Списком
+                    </button>
+                  </div>
+                </div>
+                {groupMode === 'single' && (
+                  <form
+                    onSubmit={(e) =>
+                      submit(
+                        e,
+                        async () => {
+                          await api.createGroup({
+                            code: groupCode.trim(),
+                            department_id: Number(groupDept),
+                          });
+                          setGroupCode('');
+                        },
+                        'Группа создана'
+                      )
+                    }
+                  >
+                    <fieldset disabled={busy} className="admin-form-grid">
+                      {groupDepartmentField}
+                      <label>
+                        Код группы
+                        <input
+                          required
+                          maxLength={25}
+                          value={groupCode}
+                          onChange={(e) => setGroupCode(e.target.value)}
+                          placeholder="P3215"
+                        />
+                      </label>
+                      <div className="admin-actions full">
+                        <button type="submit" className="admin-btn primary" disabled={!groupDept}>
+                          Создать группу
+                        </button>
+                      </div>
+                    </fieldset>
+                  </form>
+                )}
+                <AdminBulkGroupForm
+                  hidden={groupMode !== 'bulk'}
+                  busy={busy}
+                  department={groupDepartmentField}
+                  departmentName={
+                    groupDepartment && groupDepartment.code + ' — ' + groupDepartment.name
                   }
-                >
-                  <fieldset disabled={busy} className="admin-form-grid">
-                    <label>
-                      Направление
-                      <select
-                        required
-                        value={groupDept}
-                        disabled={departments.loading || !!departments.error}
-                        onChange={(e) => setGroupDept(e.target.value)}
-                      >
-                        <option value="">Выберите направление</option>
-                        {deptOptions}
-                      </select>
-                    </label>
-                    <label>
-                      Код группы
-                      <input
-                        required
-                        maxLength={25}
-                        value={groupCode}
-                        onChange={(e) => setGroupCode(e.target.value)}
-                        placeholder="P3215"
-                      />
-                    </label>
-                    <div className="admin-actions full">
-                      <button type="submit" className="admin-btn primary" disabled={!groupDept}>
-                        Создать группу
-                      </button>
-                    </div>
-                  </fieldset>
-                </form>
+                  onCreate={createGroups}
+                />
               </section>
               <section className="admin-card">
                 <h3>Состав группы</h3>
