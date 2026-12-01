@@ -3,6 +3,7 @@ import { AuthContext } from '../contexts/AuthContext';
 import * as api from '../services/api';
 import type { Department, Group, Subject } from '../types';
 import { apiError } from '../utils/apiError';
+import AdminRoleAssignment from './AdminRoleAssignment';
 import AdminSubjectRow from './AdminSubjectRow';
 import './admin.css';
 
@@ -89,8 +90,8 @@ export default function AdminPanel() {
   const [roles, setRoles] = useState<string[]>(['student']);
   const [userDept, setUserDept] = useState('');
   const [userGroup, setUserGroup] = useState('');
-  const [roleIsu, setRoleIsu] = useState('');
-  const [roleToAdd, setRoleToAdd] = useState('teacher');
+  const [roleSelection, setRoleSelection] = useState<{ user: AdminUser; revision: number }>();
+  const roleAssignmentRef = useRef<HTMLElement>(null);
   const [editingDept, setEditingDept] = useState<number | null>(null);
   const deptCodeRef = useRef<HTMLInputElement>(null);
   const [deptForm, setDeptForm] = useState({ code: '', name: '', alias: '' });
@@ -449,6 +450,25 @@ export default function AdminPanel() {
                   </fieldset>
                 </form>
               </section>
+              <section
+                className="admin-card admin-role-assignment"
+                aria-labelledby="admin-role-assignment-heading"
+                ref={roleAssignmentRef}
+                tabIndex={-1}
+              >
+                <h3 id="admin-role-assignment-heading">Назначить роли</h3>
+                <p className="admin-help">
+                  Найдите пользователя по ИСУ или выберите его из списка.
+                </p>
+                <AdminRoleAssignment
+                  key={roleSelection?.revision}
+                  initialUser={roleSelection?.user}
+                  roleNames={roleNames}
+                  disabled={busy}
+                  onBusyChange={setBusy}
+                  onRolesChanged={() => setRefresh((value) => value + 1)}
+                />
+              </section>
               <section className="admin-card">
                 <div className="admin-table-heading">
                   <h3>Список пользователей</h3>
@@ -501,25 +521,43 @@ export default function AdminPanel() {
                               </div>
                             </td>
                             <td>
-                              <button
-                                disabled={busy}
-                                className="admin-btn danger small"
-                                type="button"
-                                onClick={() => {
-                                  if (
-                                    confirm(
-                                      `Удалить пользователя ${u.last_name} ${u.first_name} (${u.isu})?`
+                              <div className="admin-actions">
+                                <button
+                                  disabled={busy}
+                                  className="admin-btn small"
+                                  type="button"
+                                  aria-label={`Назначить роли пользователю ${u.last_name} ${u.first_name} (${u.isu})`}
+                                  onClick={() => {
+                                    setRoleSelection((selection) => ({
+                                      user: u,
+                                      revision: (selection?.revision ?? 0) + 1,
+                                    }));
+                                    roleAssignmentRef.current?.focus({ preventScroll: true });
+                                    roleAssignmentRef.current?.scrollIntoView({ block: 'start' });
+                                  }}
+                                >
+                                  Назначить роли
+                                </button>
+                                <button
+                                  disabled={busy}
+                                  className="admin-btn danger small"
+                                  type="button"
+                                  onClick={() => {
+                                    if (
+                                      confirm(
+                                        `Удалить пользователя ${u.last_name} ${u.first_name} (${u.isu})?`
+                                      )
                                     )
-                                  )
-                                    void run(async () => {
-                                      await api.deleteUser(u.isu);
-                                      if (users.data.length === 1 && usersPage > 0)
-                                        setUsersPage((p) => p - 1);
-                                    }, 'Пользователь удалён');
-                                }}
-                              >
-                                Удалить
-                              </button>
+                                      void run(async () => {
+                                        await api.deleteUser(u.isu);
+                                        if (users.data.length === 1 && usersPage > 0)
+                                          setUsersPage((p) => p - 1);
+                                      }, 'Пользователь удалён');
+                                  }}
+                                >
+                                  Удалить
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -545,48 +583,6 @@ export default function AdminPanel() {
                   </button>
                 </div>
               </section>
-              <details className="admin-card">
-                <summary>Добавить роль существующему пользователю</summary>
-                <form
-                  onSubmit={(e) =>
-                    submit(
-                      e,
-                      async () => {
-                        await api.addRole({ isu: roleIsu.trim(), role: roleToAdd });
-                        setRoleIsu('');
-                      },
-                      'Роль добавлена'
-                    )
-                  }
-                >
-                  <fieldset disabled={busy} className="admin-form-grid">
-                    <label>
-                      ИСУ
-                      <input
-                        required
-                        inputMode="numeric"
-                        value={roleIsu}
-                        onChange={(e) => setRoleIsu(e.target.value.replace(/\D/g, ''))}
-                      />
-                    </label>
-                    <label>
-                      Роль
-                      <select value={roleToAdd} onChange={(e) => setRoleToAdd(e.target.value)}>
-                        {Object.entries(roleNames).map(([v, title]) => (
-                          <option key={v} value={v}>
-                            {title}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <div className="admin-actions full">
-                      <button className="admin-btn" type="submit">
-                        Добавить роль
-                      </button>
-                    </div>
-                  </fieldset>
-                </form>
-              </details>
             </>
           )}
 
