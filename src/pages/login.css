@@ -23,6 +23,15 @@
 .login-form{display:flex;flex-direction:column;gap:12px;margin-top:8px}
 .login-form .input{font-size:15px}
 .login-form .login-submit{margin-top:6px}
+.login-error{
+  margin:0;
+  padding:10px 12px;
+  border-radius:8px;
+  background:#fff1f2;
+  color:#9f1239;
+  font-size:14px;
+  text-align:left;
+}
 
 .login-info{margin-top:14px;font-size:13px;color:var(--muted)}
 .login-submit{height: 100%; border-radius:6px; background:  #fde68a 100%;}

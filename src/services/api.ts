@@ -4,21 +4,29 @@ import { AuthTokenStorage } from './authToken'
 import type { Department, Face, Group, Lecture, Practice, Subject, User } from '../types'
 
 const API_BASE = (import.meta.env.VITE_API_BASE?.trim() || window.location.origin).replace(/\/$/, '')
+const LOGIN_ENDPOINT = '/api/auth/login'
+const AUTH_TIMEOUT_MS = 15_000
 const api = axios.create({ baseURL: API_BASE })
 
-api.interceptors.request.use((cfg: any) => {
+api.interceptors.request.use(cfg => {
   const token = AuthTokenStorage.get()
-  if (token) cfg.headers = { ...(cfg.headers || {}), Authorization: `Bearer ${token}` }
+  if (token && cfg.url !== LOGIN_ENDPOINT) cfg.headers.set('Authorization', `Bearer ${token}`)
   return cfg
 })
 
 api.interceptors.response.use(
   response => response,
-  error => {
-    if (error?.response?.status === 401) {
+  (error: unknown) => {
+    if (axios.isAxiosError(error) && error.response?.status === 401) {
+      const token = AuthTokenStorage.get()
+      if (!token || error.config?.headers.get('Authorization') !== `Bearer ${token}`) {
+        return Promise.reject(error)
+      }
+
       AuthTokenStorage.clear()
-      if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
-        window.location.assign('/login')
+      const loginPath = `${import.meta.env.BASE_URL}login`
+      if (window.location.pathname.replace(/\/+$/, '') !== loginPath) {
+        window.location.replace(loginPath)
       }
     }
     return Promise.reject(error)
@@ -26,7 +34,11 @@ api.interceptors.response.use(
 )
 
 export const login = (isu: string, password: string, role: string) =>
-  api.post<{ token?: string; access_token?: string }>('/api/auth/login', { isu, password, role })
+  api.post<{ token?: string; access_token?: string }>(
+    LOGIN_ENDPOINT,
+    { isu, password, role },
+    { timeout: AUTH_TIMEOUT_MS }
+  )
 
 export const changePassword = (oldPassword: string, newPassword: string) =>
   api.post<{ success: boolean }>('/api/auth/change-password', {
@@ -35,7 +47,7 @@ export const changePassword = (oldPassword: string, newPassword: string) =>
   })
 
 export const getMe = () =>
-  api.get<{ isu: string; role: string; first_name: string; last_name: string; patronymic?: string; group?: string; has_photos?: boolean }>('/api/auth/me')
+  api.get<{ isu: string; role: string; first_name: string; last_name: string; patronymic?: string; group?: string; has_photos?: boolean }>('/api/auth/me', { timeout: AUTH_TIMEOUT_MS })
 
 export const register = (payload: {
   isu: string

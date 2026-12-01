@@ -131,29 +131,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUser(meUser)
       }
     } catch (err: any) {
+      if (!mountedRef.current || loadedTokenRef.current !== tokenValue) return
+
       const status = err?.response?.status
 
       if (status === 401) {
         AuthTokenStorage.clear()
         loadedTokenRef.current = null
-        if (mountedRef.current) {
-          setToken(null)
-          setUser(null)
-          setLoading(false)
-        }
+        setToken(null)
+        setUser(null)
+        setLoading(false)
         return
       }
 
       const fallbackUser = mapJwtToUser(tokenValue)
-      if (fallbackUser && mountedRef.current && loadedTokenRef.current === tokenValue) {
+      if (fallbackUser) {
         setUser(fallbackUser)
       } else {
         AuthTokenStorage.clear()
         loadedTokenRef.current = null
-        if (mountedRef.current) {
-          setToken(null)
-          setUser(null)
-        }
+        setToken(null)
+        setUser(null)
+        setLoading(false)
       }
     } finally {
       if (mountedRef.current && loadedTokenRef.current === tokenValue) {
