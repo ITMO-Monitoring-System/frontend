@@ -135,7 +135,7 @@
 }
 
 .student-personal-meta dt,
-.student-name-fields small,
+.student-profile-fields small,
 .student-name-unavailable {
   color: var(--muted);
 }
@@ -152,33 +152,33 @@
   border-top: 1px solid #e2e8f0;
 }
 
-.student-name-form fieldset {
+:is(.student-name-form, .student-password-form) fieldset {
   min-inline-size: 0;
   margin: 0;
   padding: 0;
   border: 0;
 }
 
-.student-name-fields {
+.student-profile-fields {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
 }
 
-.student-name-fields label {
+.student-profile-fields label {
   display: grid;
   gap: 6px;
   font-size: 14px;
   font-weight: 600;
 }
 
-.student-name-fields small {
+.student-profile-fields small {
   margin-inline-start: 6px;
   font-size: 12px;
   font-weight: 400;
 }
 
-.student-name-fields .input {
+.student-profile-fields .input {
   min-height: 44px;
   border-color: #cbd5e1;
   font: inherit;
@@ -195,7 +195,7 @@
   outline-offset: 2px;
 }
 
-.student-name-actions {
+.student-profile-actions {
   display: flex;
   justify-content: flex-end;
   flex-wrap: wrap;
@@ -203,19 +203,73 @@
   margin-top: 16px;
 }
 
-.student-name-error,
-.student-name-status,
+.student-profile-error,
+.student-profile-status,
 .student-name-unavailable {
   margin: 12px 0 0;
   font-size: 14px;
 }
 
-.student-name-error { color: #991b1b; }
-.student-name-status { color: #166534; }
+.student-profile-error { color: #991b1b; }
+.student-profile-status { color: #166534; }
+
+.student-password-settings {
+  margin-top: 18px;
+  padding-top: 12px;
+  border-top: 1px solid #e2e8f0;
+}
+
+.student-password-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+}
+
+.student-password-header h4 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.student-password-form {
+  margin-top: 14px;
+}
+
+.student-password-form .input[aria-invalid="true"] {
+  border-color: #b91c1c;
+}
+
+.student-password-hint {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.student-password-visibility {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline-end: auto;
+  min-height: 44px;
+  color: #475569;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.student-password-visibility input {
+  margin: 0;
+  accent-color: var(--accent);
+}
 
 @media (max-width: 680px) {
-  .student-name-fields {
+  .student-profile-fields {
     grid-template-columns: 1fr;
+  }
+
+  .student-password-visibility {
+    width: 100%;
   }
 }
 

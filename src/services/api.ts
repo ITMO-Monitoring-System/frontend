@@ -28,6 +28,12 @@ api.interceptors.response.use(
 export const login = (isu: string, password: string, role: string) =>
   api.post<{ token?: string; access_token?: string }>('/api/auth/login', { isu, password, role })
 
+export const changePassword = (oldPassword: string, newPassword: string) =>
+  api.post<{ success: boolean }>('/api/auth/change-password', {
+    old_password: oldPassword,
+    new_password: newPassword,
+  })
+
 export const getMe = () =>
   api.get<{ isu: string; role: string; first_name: string; last_name: string; patronymic?: string; group?: string; has_photos?: boolean }>('/api/auth/me')
 

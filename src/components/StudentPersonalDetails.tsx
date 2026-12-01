@@ -1,6 +1,7 @@
 import { isAxiosError } from 'axios'
 import { useContext, useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { AuthContext } from '../contexts/AuthContext'
+import StudentPasswordSettings from './StudentPasswordSettings'
 
 const nameFields = [
   { key: 'last_name', label: 'Фамилия', autoComplete: 'family-name', required: true },
@@ -133,7 +134,7 @@ export default function StudentPersonalDetails() {
           }}
         >
           <fieldset disabled={saving}>
-            <div className="student-name-fields">
+            <div className="student-profile-fields">
               {nameFields.map(({ key, label, autoComplete, required }) => (
                 <label key={key}>
                   <span>{label}{!required && <small>необязательно</small>}</span>
@@ -152,8 +153,8 @@ export default function StudentPersonalDetails() {
                 </label>
               ))}
             </div>
-            {error && <p className="student-name-error" role="alert">{error}</p>}
-            <div className="student-name-actions">
+            {error && <p className="student-profile-error" role="alert">{error}</p>}
+            <div className="student-profile-actions">
               <button className="btn ghost" type="button" onClick={closeEditor}>Отмена</button>
               <button className="btn primary" type="submit" disabled={!hasChanges}>
                 {saving ? 'Сохраняем…' : 'Сохранить'}
@@ -163,9 +164,10 @@ export default function StudentPersonalDetails() {
         </form>
       )}
       <div role="status">
-        {saved && <p className="student-name-status">ФИО обновлено.</p>}
+        {saved && <p className="student-profile-status">ФИО обновлено.</p>}
         {!hasProfile && <p className="student-name-unavailable">Не удалось загрузить ФИО.</p>}
       </div>
+      <StudentPasswordSettings />
     </section>
   )
 }
