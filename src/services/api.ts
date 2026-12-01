@@ -129,15 +129,21 @@ export const listLecturesByGroup = (code: string, from?: string, to?: string) =>
     params: { from, to },
   })
 
-export const createLecture = (payload: {
+export type LecturePayload = {
   date: string
   group_ids: string[]
   subject_id: number
-  teacher_id: string
-}) => api.post<Lecture>('/api/lectures', payload)
+  duration_minutes: number
+  room: string
+  camera: string
+}
 
-export const updateLecture = (id: number, payload: Parameters<typeof createLecture>[0]) =>
-  api.put<Lecture>(`/api/lectures/${id}`, payload)
+export const createLecture = (payload: LecturePayload) => api.post<Lecture>('/api/lectures', payload)
+
+export const updateLecture = (id: number, payload: LecturePayload, expectedRevision: number) =>
+  api.put<Lecture>(`/api/lectures/${id}`, { ...payload, expected_revision: expectedRevision })
+
+export const deleteLecture = (id: number) => api.delete<void>(`/api/lectures/${id}`)
 
 export const getLectureById = (id: number) =>
   api.get<Lecture>(`/api/lectures/${encodeURIComponent(String(id))}`)
