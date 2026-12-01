@@ -13,6 +13,7 @@ import {
 import { AuthContext } from '../contexts/AuthContext'
 import type { Subject as SubjectType } from '../types'
 import ConsentModal from './ConsentModal'
+import StudentPersonalDetails from './StudentPersonalDetails'
 import {
   BIOMETRIC_CONSENT_TITLE,
   BIOMETRIC_CONSENT_TEXT,
@@ -832,6 +833,7 @@ export default function StudentsProfile() {
   return (
     <div className="student-profile-page" style={{ maxWidth: 1000, margin: '0 auto', padding: 16 }}>
       <h2>Профиль студента</h2>
+      <StudentPersonalDetails />
       <PhotoStatusBadge />
       <StudentFacesUpload />
       <StudentVisitsAnalytics />
