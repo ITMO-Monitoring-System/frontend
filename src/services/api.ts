@@ -254,25 +254,19 @@ export const getSubjectById = (id: number) =>
   api.get<Subject>(`/api/subjects/${encodeURIComponent(String(id))}`)
 
 export const uploadFaces = (
-  files: {
-    left: File
-    right: File
-    center: File
-  },
+  files: Partial<Record<'left' | 'right' | 'center', File>>,
   onUploadProgress?: (progressEvent: AxiosProgressEvent) => void
 ) => {
   const formData = new FormData()
-  formData.append('left_face', files.left)
-  formData.append('right_face', files.right)
-  formData.append('center_face', files.center)
+  for (const [slot, file] of Object.entries(files)) {
+    if (file) formData.append(`${slot}_face`, file)
+  }
   return api.post('/api/user/upload/faces', formData, {
     headers: {
       'Accept': 'application/json',
     },
     onUploadProgress,
-    timeout: 120000,
-    maxContentLength: Infinity,
-    maxBodyLength: Infinity,
+    timeout: 165000,
   })
 }
 
@@ -280,6 +274,7 @@ export const listFaces = (userIdOrIsu: string) =>
   api.get<Face[]>(`/users/${encodeURIComponent(userIdOrIsu)}/faces`)
 
 export type FacesMeta = {
+  max_photo_mib?: number
   has_faces: boolean
   updated_at?: string
   slots?: Array<'left' | 'center' | 'right'>

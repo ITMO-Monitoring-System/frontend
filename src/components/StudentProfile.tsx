@@ -1,4 +1,5 @@
 import { useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { isAxiosError } from 'axios'
 import type { AxiosProgressEvent } from 'axios'
 import {
   uploadFaces,
@@ -57,7 +58,37 @@ const SLOT_LABELS: Record<Slot, string> = {
   right: 'Правая',
 }
 
-type SavedFace = { url: string; blob: Blob; updatedAt: string | null }
+const PHOTO_SLOTS: Slot[] = ['left', 'center', 'right']
+const DEFAULT_MAX_PHOTO_MIB = 8
+const PHOTO_ACCEPT = 'image/jpeg,image/png,.jpg,.jpeg,.png'
+const MEBIBYTE = 1024 * 1024
+
+type PhotosBySlot<T> = Partial<Record<Slot, T>>
+type PhotoDraft = { file: File; url: string }
+
+function photoFileError(file: File, maxPhotoMiB: number): string {
+  if (!file.size) return 'файл пустой.'
+  if (file.size > maxPhotoMiB * MEBIBYTE) return `размер файла превышает ${maxPhotoMiB} МБ.`
+  const type = file.type.toLowerCase()
+  if (type === 'image/jpeg' || type === 'image/png') return ''
+  if ((!type || type === 'application/octet-stream') && /\.(jpe?g|png)$/i.test(file.name)) return ''
+  return 'выберите файл JPEG или PNG.'
+}
+
+function photoUploadError(error: unknown, maxPhotoMiB: number): string {
+  if (isAxiosError(error)) {
+    const status = error.response?.status
+    const message = error.response?.data?.error
+    if (status === 422) return 'На одной из фотографий не удалось распознать лицо.'
+    if (status === 413 && typeof message !== 'string') {
+      return `Фотографии слишком большие. Выберите файлы до ${maxPhotoMiB} МБ каждый.`
+    }
+    if ((status === 400 || status === 403 || status === 413 || status === 415) && typeof message === 'string') {
+      return message
+    }
+  }
+  return 'Не удалось сохранить фотографии. Повторите попытку.'
+}
 
 function formatUpdated(iso: string | null): string {
   if (!iso) return ''
@@ -72,13 +103,52 @@ function formatUpdated(iso: string | null): string {
   })
 }
 
+function PhotoPicker({
+  slot,
+  replace = false,
+  disabled,
+  onSelect,
+}: {
+  slot: Slot
+  replace?: boolean
+  disabled: boolean
+  onSelect: (slot: Slot, file: File) => void
+}) {
+  return (
+    <label className={replace ? 'photo-slot-action' : 'upload-box'}>
+      <input
+        type="file"
+        accept={PHOTO_ACCEPT}
+        aria-label={`${replace ? 'Заменить' : 'Выбрать'} фото: ${SLOT_LABELS[slot]}`}
+        aria-describedby="face-upload-limits"
+        disabled={disabled}
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0]
+          if (file) onSelect(slot, file)
+          event.currentTarget.value = ''
+        }}
+      />
+      {replace ? 'Заменить' : (
+        <span className="upload-inner">
+          <span className="upload-plus" aria-hidden="true">+</span>
+          <span>Выбрать</span>
+        </span>
+      )}
+    </label>
+  )
+}
+
 function StudentFacesUpload() {
   const auth = useContext(AuthContext)
   const currentUserIsu = (auth?.user?.isu ?? auth?.user?.id ?? '').toString().trim()
-  const [files, setFiles] = useState<Partial<Record<Slot, File>>>({})
-  const [previews, setPreviews] = useState<Partial<Record<Slot, string>>>({})
-  const [saved, setSaved] = useState<Partial<Record<Slot, SavedFace>>>({})
+  const [drafts, setDrafts] = useState<PhotosBySlot<PhotoDraft>>({})
+  const [saved, setSaved] = useState<PhotosBySlot<string>>({})
+  const [updatedAt, setUpdatedAt] = useState<string | null>(null)
   const [savedLoading, setSavedLoading] = useState<boolean>(false)
+  const [maxPhotoMiB, setMaxPhotoMiB] = useState(DEFAULT_MAX_PHOTO_MIB)
+  const [photosRefresh, setPhotosRefresh] = useState(0)
+  const [savedLoadError, setSavedLoadError] = useState(false)
+  const [uploadError, setUploadError] = useState('')
   const [uploading, setUploading] = useState(false)
   const [progress, setProgress] = useState<number>(0)
   const [biometricConsent, setBiometricConsent] = useState<boolean | null>(null)
@@ -86,20 +156,13 @@ function StudentFacesUpload() {
   const [consentBusy, setConsentBusy] = useState(false)
   const [lightbox, setLightbox] = useState<Slot | null>(null)
 
-  // Хранения objectURL для корректной очистки на анмаунте.
-  const previewsRef = useRef(previews)
+  const draftsRef = useRef(drafts)
   const savedRef = useRef(saved)
-  useEffect(() => {
-    previewsRef.current = previews
-  }, [previews])
-  useEffect(() => {
-    savedRef.current = saved
-  }, [saved])
 
   useEffect(() => {
     return () => {
-      Object.values(previewsRef.current).forEach((url) => url && URL.revokeObjectURL(url))
-      Object.values(savedRef.current).forEach((s) => s && URL.revokeObjectURL(s.url))
+      Object.values(draftsRef.current).forEach(({ url }) => URL.revokeObjectURL(url))
+      Object.values(savedRef.current).forEach(URL.revokeObjectURL)
     }
   }, [])
 
@@ -121,136 +184,110 @@ function StudentFacesUpload() {
     }
   }, [])
 
-  const loadSavedFaces = async () => {
-    setSavedLoading(true)
-    try {
-      const metaRes = await getMyFacesMeta()
-      const meta = metaRes.data
-      if (!meta?.has_faces) {
-        Object.values(savedRef.current).forEach((s) => s && URL.revokeObjectURL(s.url))
-        setSaved({})
-        return
-      }
-      const slots: Slot[] = ['left', 'center', 'right']
-      const fetched = await Promise.all(
-        slots.map(async (slot) => {
-          const res = await getMyFaceBlob(slot)
-          const blob = res.data as Blob
-          return [slot, { url: URL.createObjectURL(blob), blob, updatedAt: meta.updated_at ?? null }] as const
-        })
-      )
-      // Revoke предыдущие URL перед заменой.
-      Object.values(savedRef.current).forEach((s) => s && URL.revokeObjectURL(s.url))
-      const next: Partial<Record<Slot, SavedFace>> = {}
-      for (const [slot, face] of fetched) next[slot] = face
+  useEffect(() => {
+    if (biometricConsent === null) return
+    let active = true
+    setSavedLoading(biometricConsent)
+    setSavedLoadError(false)
+    const replaceSaved = (next: PhotosBySlot<string>, timestamp: string | null = null) => {
+      Object.values(savedRef.current).forEach(URL.revokeObjectURL)
+      savedRef.current = next
       setSaved(next)
-    } catch (err) {
-      console.error('Не удалось загрузить сохранённые фотографии:', err)
-    } finally {
-      setSavedLoading(false)
+      setUpdatedAt(timestamp)
     }
+    if (!biometricConsent) replaceSaved({})
+    const load = async () => {
+      try {
+        const { data: meta } = await getMyFacesMeta()
+        if (!active) return
+        setMaxPhotoMiB(meta.max_photo_mib || DEFAULT_MAX_PHOTO_MIB)
+        if (!biometricConsent || !meta.has_faces) {
+          replaceSaved({})
+          return
+        }
+        const responses = await Promise.all(PHOTO_SLOTS.map((slot) => getMyFaceBlob(slot)))
+        if (!active) return
+        const next: PhotosBySlot<string> = {}
+        PHOTO_SLOTS.forEach((slot, index) => {
+          next[slot] = URL.createObjectURL(responses[index].data)
+        })
+        replaceSaved(next, meta.updated_at)
+      } catch {
+        if (active && biometricConsent) setSavedLoadError(true)
+      } finally {
+        if (active) setSavedLoading(false)
+      }
+    }
+    void load()
+    return () => {
+      active = false
+    }
+  }, [biometricConsent, photosRefresh])
+
+  const updateDrafts = (next: PhotosBySlot<PhotoDraft>) => {
+    for (const slot of PHOTO_SLOTS) {
+      const current = draftsRef.current[slot]
+      if (current && current !== next[slot]) URL.revokeObjectURL(current.url)
+    }
+    draftsRef.current = next
+    setDrafts(next)
+    setUploadError('')
   }
 
-  useEffect(() => {
-    if (biometricConsent) {
-      void loadSavedFaces()
-    } else {
-      Object.values(savedRef.current).forEach((s) => s && URL.revokeObjectURL(s.url))
-      setSaved({})
-    }
-  }, [biometricConsent])
-
-  const onSelect = (slot: Slot, file: File | null) => {
-    if (!file) return
-
-    const maxMb = 8
-    if (file.size > maxMb * 1024 * 1024) {
-      alert(`Файл слишком большой (максимум ${maxMb} МБ)`)
+  const onSelect = (slot: Slot, file: File) => {
+    const error = photoFileError(file, maxPhotoMiB)
+    if (error) {
+      setUploadError(`${SLOT_LABELS[slot]} фотография: ${error}`)
       return
     }
-
-    const previewUrl = URL.createObjectURL(file)
-
-    if (previews[slot]) URL.revokeObjectURL(previews[slot]!)
-
-    setFiles((prev) => ({ ...prev, [slot]: file }))
-    setPreviews((prev) => ({ ...prev, [slot]: previewUrl }))
+    updateDrafts({ ...draftsRef.current, [slot]: { file, url: URL.createObjectURL(file) } })
   }
 
   const removeSlot = (slot: Slot) => {
-    if (previews[slot]) URL.revokeObjectURL(previews[slot]!)
-    setFiles((prev) => {
-      const copy = { ...prev }
-      delete copy[slot]
-      return copy
-    })
-    setPreviews((prev) => {
-      const copy = { ...prev }
-      delete copy[slot]
-      return copy
-    })
+    const next = { ...draftsRef.current }
+    delete next[slot]
+    updateDrafts(next)
   }
 
-  const hasNewFiles = useMemo(() => Object.keys(files).length > 0, [files])
-  const hasAllSaved = useMemo(
-    () => !!(saved.left && saved.center && saved.right),
-    [saved]
-  )
-  const hasAllNewFiles = useMemo(
-    () => !!(files.left && files.center && files.right),
-    [files]
-  )
+  const hasNewFiles = PHOTO_SLOTS.some((slot) => drafts[slot])
+  const hasAllSaved = PHOTO_SLOTS.every((slot) => saved[slot])
+  const hasAllNewFiles = PHOTO_SLOTS.every((slot) => drafts[slot])
+  const savedLabel = formatUpdated(updatedAt)
 
-  // Сохранение возможно если:
-  //  - есть хотя бы один новый файл И уже все три сохранены (заменяем недостающие из saved)
-  //  - либо есть все три новых файла (первичная загрузка)
   const canSubmit =
     currentUserIsu.length > 0 &&
     !uploading &&
     !consentBusy &&
     ((hasNewFiles && hasAllSaved) || hasAllNewFiles)
 
-  const buildFileForSlot = async (slot: Slot): Promise<File> => {
-    if (files[slot]) return files[slot]!
-    const s = saved[slot]
-    if (!s) throw new Error(`нет данных для слота ${slot}`)
-    const type = s.blob.type || 'image/jpeg'
-    const ext = type === 'image/png' ? 'png' : 'jpg'
-    return new File([s.blob], `${slot}.${ext}`, { type })
-  }
-
   const doUpload = async () => {
+    const files: PhotosBySlot<File> = {}
+    for (const slot of PHOTO_SLOTS) {
+      const file = drafts[slot]?.file
+      if (!file) continue
+      const error = photoFileError(file, maxPhotoMiB)
+      if (error) {
+        setUploadError(`${SLOT_LABELS[slot]} фотография: ${error}`)
+        return
+      }
+      files[slot] = file
+    }
+    setUploadError('')
     setUploading(true)
     setProgress(0)
 
     try {
-      const [left, center, right] = await Promise.all([
-        buildFileForSlot('left'),
-        buildFileForSlot('center'),
-        buildFileForSlot('right'),
-      ])
+      await uploadFaces(files, (ev: AxiosProgressEvent) => {
+        const total = ev.total ?? 0
+        setProgress(total > 0 ? Math.min(100, Math.round((ev.loaded / total) * 100)) : 0)
+      })
 
-      await uploadFaces(
-        { left, right, center },
-        (ev: AxiosProgressEvent) => {
-          const loaded = ev.loaded ?? 0
-          const total = ev.total ?? 0
-          const pct = total > 0 ? Math.round((loaded / total) * 100) : 0
-          setProgress(pct)
-        }
-      )
-
-      Object.values(previews).forEach((url) => url && URL.revokeObjectURL(url))
-      setFiles({})
-      setPreviews({})
+      updateDrafts({})
       setProgress(0)
-      await Promise.all([auth?.refresh(), loadSavedFaces()])
-    } catch (err: any) {
-      console.error('Ошибка загрузки фотографий:', err)
-      let errorMessage = 'Ошибка загрузки фотографий'
-      if (err?.response?.data?.error) errorMessage += `: ${err.response.data.error}`
-      else if (err?.message) errorMessage += `: ${err.message}`
-      alert(errorMessage)
+      setPhotosRefresh((value) => value + 1)
+      void auth?.refresh().catch(() => undefined)
+    } catch (err) {
+      setUploadError(photoUploadError(err, maxPhotoMiB))
     } finally {
       setUploading(false)
     }
@@ -296,8 +333,6 @@ function StudentFacesUpload() {
     try {
       await revokeBiometricConsent()
       setBiometricConsent(false)
-      Object.values(savedRef.current).forEach((s) => s && URL.revokeObjectURL(s.url))
-      setSaved({})
       await auth?.refresh()
       alert('Согласие отозвано, биометрические данные удалены')
     } catch (err) {
@@ -342,7 +377,7 @@ function StudentFacesUpload() {
               type="button"
               className="consent-link"
               onClick={handleRevokeConsent}
-              disabled={consentBusy}
+              disabled={consentBusy || uploading}
             >
               Отозвать согласие
             </button>
@@ -354,79 +389,66 @@ function StudentFacesUpload() {
           </div>
         ) : null}
 
+        <div className="faces-sub" id="face-upload-limits">
+          JPEG или PNG. До {maxPhotoMiB} МБ и 25 Мп на фотографию.
+        </div>
         <div className="slots-row">
-          {(['left', 'center', 'right'] as Slot[]).map((slot) => {
-            const newFile = files[slot]
-            const savedFace = saved[slot]
-            const previewUrl = newFile ? previews[slot] : savedFace?.url
-            const isNew = !!newFile
-            const isSaved = !newFile && !!savedFace
+          {PHOTO_SLOTS.map((slot) => {
+            const draft = drafts[slot]
+            const previewUrl = draft?.url ?? saved[slot]
+            const label = SLOT_LABELS[slot]
+            const disabled = uploading || consentBusy
 
             return (
               <div className="slot" key={slot}>
-                <div className="slot-label">{SLOT_LABELS[slot]}</div>
-                <div className="slot-thumb">
-                  {previewUrl ? (
-                    <div className={`thumb ${isNew ? 'thumb-new' : 'thumb-saved'}`}>
-                      <img
-                        src={previewUrl}
-                        alt={slot}
-                        className="thumb-img"
-                        onClick={() => setLightbox(slot)}
-                      />
-                      <div className={`thumb-badge ${isNew ? 'badge-new' : 'badge-saved'}`}>
-                        {isNew ? 'Новое' : 'Сохранено'}
-                      </div>
-                      {isNew ? (
-                        <button
-                          className="thumb-remove"
-                          onClick={() => removeSlot(slot)}
-                          disabled={uploading}
-                          type="button"
-                          title="Отменить замену"
-                          aria-label="Отменить замену"
-                        >
-                          ×
-                        </button>
-                      ) : null}
-                      {isSaved ? (
-                        <label className="thumb-replace">
-                          <input
-                            type="file"
-                            accept="image/*"
-                            disabled={uploading}
-                            onChange={(e) => onSelect(slot, e.target.files?.[0] || null)}
-                            style={{ display: 'none' }}
-                          />
-                          Заменить
-                        </label>
-                      ) : null}
-                    </div>
-                  ) : savedLoading ? (
-                    <div className="thumb thumb-skeleton" aria-busy="true" />
-                  ) : (
-                    <label className="upload-box">
-                      <input
-                        type="file"
-                        accept="image/*"
-                        disabled={uploading}
-                        onChange={(e) => onSelect(slot, e.target.files?.[0] || null)}
-                        style={{ display: 'none' }}
-                      />
-                      <div className="upload-inner">
-                        <div className="upload-plus">+</div>
-                        <div className="upload-text">{SLOT_LABELS[slot]}</div>
-                      </div>
-                    </label>
-                  )}
-                </div>
-                {isSaved && savedFace?.updatedAt ? (
-                  <div className="slot-meta">Обновлено {formatUpdated(savedFace.updatedAt)}</div>
-                ) : null}
+                <div className="slot-label">{label}</div>
+                {previewUrl ? (
+                  <>
+                    <button
+                      type="button"
+                      className={`thumb ${draft ? 'thumb-new' : 'thumb-saved'}`}
+                      aria-label={`Открыть фото: ${label}`}
+                      onClick={() => setLightbox(slot)}
+                    >
+                      <img src={previewUrl} alt="" className="thumb-img" />
+                    </button>
+                    <span className={`photo-status ${draft ? 'badge-new' : 'badge-saved'}`}>
+                      {draft ? 'Новое' : 'Сохранено'}
+                    </span>
+                    {draft ? (
+                      <button
+                        type="button"
+                        className="photo-slot-action"
+                        disabled={disabled}
+                        onClick={() => removeSlot(slot)}
+                        aria-label={`Убрать выбранное фото: ${label}`}
+                      >
+                        Убрать
+                      </button>
+                    ) : (
+                      <PhotoPicker slot={slot} replace disabled={disabled} onSelect={onSelect} />
+                    )}
+                  </>
+                ) : savedLoading ? (
+                  <div className="thumb thumb-skeleton" aria-busy="true" />
+                ) : (
+                  <PhotoPicker slot={slot} disabled={disabled} onSelect={onSelect} />
+                )}
               </div>
             )
           })}
         </div>
+        {hasAllSaved && savedLabel && <div className="faces-sub">Последнее обновление {savedLabel}</div>}
+
+        {savedLoadError && (
+          <div className="error-text" role="status">
+            Не удалось обновить сохранённые фотографии.{' '}
+            <button type="button" className="consent-link" onClick={() => setPhotosRefresh((value) => value + 1)}>
+              Повторить загрузку
+            </button>
+          </div>
+        )}
+        {uploadError && <div className="error-text" role="alert">{uploadError}</div>}
 
         {uploading && (
           <div className="progress-row">
@@ -450,11 +472,7 @@ function StudentFacesUpload() {
             <button
               className="btn ghost"
               type="button"
-              onClick={() => {
-                Object.values(previews).forEach((url) => url && URL.revokeObjectURL(url))
-                setFiles({})
-                setPreviews({})
-              }}
+              onClick={() => updateDrafts({})}
             >
               Отменить изменения
             </button>
@@ -462,24 +480,33 @@ function StudentFacesUpload() {
         </div>
       </div>
 
-      {lightbox ? (
-        <div className="faces-lightbox" onClick={() => setLightbox(null)}>
+      {lightbox && (
+        <dialog
+          className="faces-lightbox"
+          aria-label={`Фотография: ${SLOT_LABELS[lightbox]}`}
+          ref={(dialog) => {
+            if (dialog && !dialog.open) dialog.showModal()
+          }}
+          onClose={() => setLightbox(null)}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) event.currentTarget.close()
+          }}
+        >
           <img
-            src={(files[lightbox] ? previews[lightbox] : saved[lightbox]?.url) || ''}
-            alt={lightbox}
+            src={drafts[lightbox]?.url ?? saved[lightbox]}
+            alt={SLOT_LABELS[lightbox]}
             className="faces-lightbox-img"
-            onClick={(e) => e.stopPropagation()}
           />
           <button
             className="faces-lightbox-close"
             type="button"
-            onClick={() => setLightbox(null)}
-            aria-label="Закрыть"
+            onClick={(event) => event.currentTarget.closest('dialog')?.close()}
+            aria-label="Закрыть фото"
           >
             ×
           </button>
-        </div>
-      ) : null}
+        </dialog>
+      )}
 
       <ConsentModal
         open={consentModalOpen}
