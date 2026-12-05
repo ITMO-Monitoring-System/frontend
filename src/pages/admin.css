@@ -541,6 +541,13 @@ section.admin-bulk-feedback {
 .admin-department-groups-table tbody tr:last-child th {
   border-bottom: 0;
 }
+.admin-group-department-name {
+  display: block;
+  margin-top: 6px;
+  color: #64748b;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 .admin-subject-table {
   table-layout: fixed;
 }
