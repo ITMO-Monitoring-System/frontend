@@ -28,10 +28,10 @@ function pluralizeUsers(count: number): string {
   return 'пользователей';
 }
 const USERS_SORT_OPTIONS: { value: string; label: string }[] = [
-  { value: 'last_name', label: 'Фамилия (по возрастанию)' },
-  { value: '-last_name', label: 'Фамилия (по убыванию)' },
-  { value: 'first_name', label: 'Имя (по возрастанию)' },
-  { value: '-first_name', label: 'Имя (по убыванию)' },
+  { value: 'last_name', label: 'Фамилия (А→Я)' },
+  { value: '-last_name', label: 'Фамилия (Я→А)' },
+  { value: 'first_name', label: 'Имя (А→Я)' },
+  { value: '-first_name', label: 'Имя (Я→А)' },
   { value: 'isu', label: 'ИСУ (по возрастанию)' },
   { value: '-isu', label: 'ИСУ (по убыванию)' },
 ];
