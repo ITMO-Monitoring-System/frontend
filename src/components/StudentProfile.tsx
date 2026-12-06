@@ -59,7 +59,8 @@ const SLOT_LABELS: Record<Slot, string> = {
 }
 
 const PHOTO_SLOTS: Slot[] = ['left', 'center', 'right']
-const DEFAULT_MAX_PHOTO_MIB = 8
+const MAX_PHOTO_MIB = 5
+const MAX_PHOTO_PIXELS = 25_000_000
 const PHOTO_ACCEPT = 'image/jpeg,image/png,.jpg,.jpeg,.png'
 const MEBIBYTE = 1024 * 1024
 
@@ -145,7 +146,8 @@ function StudentFacesUpload() {
   const [saved, setSaved] = useState<PhotosBySlot<string>>({})
   const [updatedAt, setUpdatedAt] = useState<string | null>(null)
   const [savedLoading, setSavedLoading] = useState<boolean>(false)
-  const [maxPhotoMiB, setMaxPhotoMiB] = useState(DEFAULT_MAX_PHOTO_MIB)
+  const [maxPhotoMiB, setMaxPhotoMiB] = useState(MAX_PHOTO_MIB)
+  const [checkingPhoto, setCheckingPhoto] = useState(false)
   const [photosRefresh, setPhotosRefresh] = useState(0)
   const [savedLoadError, setSavedLoadError] = useState(false)
   const [uploadError, setUploadError] = useState('')
@@ -158,9 +160,14 @@ function StudentFacesUpload() {
 
   const draftsRef = useRef(drafts)
   const savedRef = useRef(saved)
+  const checkingPhotoURL = useRef<string | null>(null)
 
   useEffect(() => {
     return () => {
+      if (checkingPhotoURL.current) {
+        URL.revokeObjectURL(checkingPhotoURL.current)
+        checkingPhotoURL.current = null
+      }
       Object.values(draftsRef.current).forEach(({ url }) => URL.revokeObjectURL(url))
       Object.values(savedRef.current).forEach(URL.revokeObjectURL)
     }
@@ -200,7 +207,7 @@ function StudentFacesUpload() {
       try {
         const { data: meta } = await getMyFacesMeta()
         if (!active) return
-        setMaxPhotoMiB(meta.max_photo_mib || DEFAULT_MAX_PHOTO_MIB)
+        setMaxPhotoMiB(Math.min(meta.max_photo_mib || MAX_PHOTO_MIB, MAX_PHOTO_MIB))
         if (!biometricConsent || !meta.has_faces) {
           replaceSaved({})
           return
@@ -234,13 +241,40 @@ function StudentFacesUpload() {
     setUploadError('')
   }
 
-  const onSelect = (slot: Slot, file: File) => {
+  const onSelect = async (slot: Slot, file: File) => {
+    if (checkingPhotoURL.current) return
     const error = photoFileError(file, maxPhotoMiB)
     if (error) {
       setUploadError(`${SLOT_LABELS[slot]} фотография: ${error}`)
       return
     }
-    updateDrafts({ ...draftsRef.current, [slot]: { file, url: URL.createObjectURL(file) } })
+
+    const url = URL.createObjectURL(file)
+    checkingPhotoURL.current = url
+    setCheckingPhoto(true)
+    setUploadError('')
+
+    let imageError = ''
+    try {
+      const image = new Image()
+      image.src = url
+      await image.decode()
+      if (image.naturalWidth * image.naturalHeight > MAX_PHOTO_PIXELS) {
+        imageError = 'максимальное разрешение — 25 Мп.'
+      }
+    } catch {
+      imageError = 'выберите исправный файл JPEG или PNG.'
+    }
+
+    if (checkingPhotoURL.current !== url) return
+    checkingPhotoURL.current = null
+    setCheckingPhoto(false)
+    if (imageError) {
+      URL.revokeObjectURL(url)
+      setUploadError(`${SLOT_LABELS[slot]} фотография: ${imageError}`)
+      return
+    }
+    updateDrafts({ ...draftsRef.current, [slot]: { file, url } })
   }
 
   const removeSlot = (slot: Slot) => {
@@ -257,6 +291,7 @@ function StudentFacesUpload() {
   const canSubmit =
     currentUserIsu.length > 0 &&
     !uploading &&
+    !checkingPhoto &&
     !consentBusy &&
     ((hasNewFiles && hasAllSaved) || hasAllNewFiles)
 
@@ -377,7 +412,7 @@ function StudentFacesUpload() {
               type="button"
               className="consent-link"
               onClick={handleRevokeConsent}
-              disabled={consentBusy || uploading}
+              disabled={consentBusy || uploading || checkingPhoto}
             >
               Отозвать согласие
             </button>
@@ -397,7 +432,7 @@ function StudentFacesUpload() {
             const draft = drafts[slot]
             const previewUrl = draft?.url ?? saved[slot]
             const label = SLOT_LABELS[slot]
-            const disabled = uploading || consentBusy
+            const disabled = uploading || consentBusy || checkingPhoto
 
             return (
               <div className="slot" key={slot}>
@@ -472,6 +507,7 @@ function StudentFacesUpload() {
             <button
               className="btn ghost"
               type="button"
+              disabled={checkingPhoto}
               onClick={() => updateDrafts({})}
             >
               Отменить изменения
