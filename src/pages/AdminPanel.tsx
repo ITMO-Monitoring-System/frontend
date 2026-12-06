@@ -190,7 +190,6 @@ export default function AdminPanel() {
   const [usersRole, setUsersRole] = useState('');
   const [usersDept, setUsersDept] = useState('');
   const [usersGroup, setUsersGroup] = useState('');
-  const [usersGroupDraft, setUsersGroupDraft] = useState('');
   const [usersSort, setUsersSort] = useState('last_name');
   const [usersPage, setUsersPage] = useState(0);
   const [selectedUserIsus, setSelectedUserIsus] = useState<Set<string>>(new Set());
@@ -225,18 +224,6 @@ export default function AdminPanel() {
   useEffect(() => {
     if (editingDept !== null) deptCodeRef.current?.focus();
   }, [editingDept]);
-
-  useEffect(() => {
-    const handle = setTimeout(() => {
-      setUsersGroup((current) => {
-        const next = usersGroupDraft.trim();
-        return next === current ? current : next;
-      });
-      setUsersPage(0);
-      setSelectedUserIsus(new Set());
-    }, 400);
-    return () => clearTimeout(handle);
-  }, [usersGroupDraft]);
 
   const departments = useResource<Department[]>(
     useCallback(async () => {
@@ -278,11 +265,23 @@ export default function AdminPanel() {
     { items: [], total: 0 }
   );
   const usersFilterGroups = useResource<Group[]>(
-    useCallback(
-      async () =>
-        usersDept ? (await api.listGroupsByDepartment(Number(usersDept))).data || [] : [],
-      [usersDept]
-    ),
+    useCallback(async () => {
+      if (usersDept) {
+        return (await api.listGroupsByDepartment(Number(usersDept))).data || [];
+      }
+      if (!departments.data.length) return [];
+      const perDepartment = await Promise.all(
+        departments.data.map((d) =>
+          api
+            .listGroupsByDepartment(d.id)
+            .then((r) => r.data || [])
+            .catch(() => [])
+        )
+      );
+      return perDepartment
+        .flat()
+        .sort((a, b) => a.code.localeCompare(b.code, 'ru', { numeric: true }));
+    }, [usersDept, departments.data]),
     refresh,
     []
   );
@@ -386,6 +385,12 @@ export default function AdminPanel() {
   };
   const updateUsersDept = (value: string) => {
     setUsersDept(value);
+    setUsersGroup('');
+    setUsersPage(0);
+    setSelectedUserIsus(new Set());
+  };
+  const updateUsersGroup = (value: string) => {
+    setUsersGroup(value);
     setUsersPage(0);
     setSelectedUserIsus(new Set());
   };
@@ -397,7 +402,6 @@ export default function AdminPanel() {
     setUsersRole('');
     setUsersDept('');
     setUsersGroup('');
-    setUsersGroupDraft('');
     setUsersSort('last_name');
     setUsersPage(0);
     setSelectedUserIsus(new Set());
@@ -790,18 +794,18 @@ export default function AdminPanel() {
                   </label>
                   <label>
                     Группа
-                    <input
-                      type="text"
-                      value={usersGroupDraft}
-                      placeholder="Код группы, например M3101"
-                      list="admin-users-group-options"
-                      onChange={(e) => setUsersGroupDraft(e.target.value)}
-                    />
-                    <datalist id="admin-users-group-options">
+                    <select
+                      value={usersGroup}
+                      disabled={usersFilterGroups.loading || !!usersFilterGroups.error}
+                      onChange={(e) => updateUsersGroup(e.target.value)}
+                    >
+                      <option value="">Все группы</option>
                       {usersFilterGroups.data.map((g) => (
-                        <option key={g.code} value={g.code} />
+                        <option key={g.code} value={g.code}>
+                          {g.code}
+                        </option>
                       ))}
-                    </datalist>
+                    </select>
                   </label>
                   <label>
                     Сортировка
@@ -813,7 +817,7 @@ export default function AdminPanel() {
                       ))}
                     </select>
                   </label>
-                  {(usersRole || usersDept || usersGroupDraft || usersSort !== 'last_name') && (
+                  {(usersRole || usersDept || usersGroup || usersSort !== 'last_name') && (
                     <button
                       type="button"
                       className="admin-btn small"
@@ -824,6 +828,11 @@ export default function AdminPanel() {
                     </button>
                   )}
                 </div>
+                {usersFilterGroups.error && (
+                  <p role="alert" className="admin-notice error">
+                    {usersFilterGroups.error}
+                  </p>
+                )}
                 {selectedUserIsus.size > 0 && (
                   <div className="admin-bulk-bar">
                     <span>Выбрано пользователей: {selectedUserIsus.size}</span>
