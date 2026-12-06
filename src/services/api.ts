@@ -140,7 +140,10 @@ export const deleteDepartment = (id: number) =>
 export const createGroup = (payload: { code: string; department_id: number }) =>
   api.post<{ code: string; department_id: number }>('/api/groups', payload)
 
-export const updateGroup = (currentCode: string, payload: { code: string; department_id: number }) =>
+export const updateGroup = (
+  currentCode: string,
+  payload: { code: string; department_id: number; expected_revision: number }
+) =>
   api.put<Group>(`/api/groups/${encodeURIComponent(currentCode)}`, payload)
 
 export type BulkCreateGroupsResult = {

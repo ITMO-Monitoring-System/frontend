@@ -5,11 +5,21 @@ type Props = {
   group: Group;
   departments: Department[];
   busy: boolean;
+  needsRefresh: boolean;
   onSave: (code: string, departmentID: number) => void;
   onCancel: () => void;
+  onRefresh: () => void;
 };
 
-export default function AdminGroupEditor({ group, departments, busy, onSave, onCancel }: Props) {
+export default function AdminGroupEditor({
+  group,
+  departments,
+  busy,
+  needsRefresh,
+  onSave,
+  onCancel,
+  onRefresh,
+}: Props) {
   const [code, setCode] = useState(group.code);
   const [departmentID, setDepartmentID] = useState(group.department_id ?? 0);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -21,13 +31,16 @@ export default function AdminGroupEditor({ group, departments, busy, onSave, onC
   const nextCode = code === group.code ? code : code.trim();
   const unchanged = nextCode === group.code && departmentID === group.department_id;
   const department = departments.find(({ id }) => id === departmentID);
-  const canSave = !unchanged && !!nextCode && !!department;
+  const canSave = !needsRefresh && !!group.revision && !unchanged && !!nextCode && !!department;
 
   return (
     <section className="admin-card" aria-labelledby="admin-group-editor-title">
       <h3 ref={heading} id="admin-group-editor-title" tabIndex={-1}>
         Редактирование группы {group.code}
       </h3>
+      {!group.revision && (
+        <p className="admin-help">Редактирование станет доступно после обновления сервера.</p>
+      )}
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -74,6 +87,11 @@ export default function AdminGroupEditor({ group, departments, busy, onSave, onC
             <button type="button" className="admin-btn" onClick={onCancel}>
               Отменить
             </button>
+            {needsRefresh && (
+              <button type="button" className="admin-btn" onClick={onRefresh}>
+                Закрыть форму и обновить список
+              </button>
+            )}
           </div>
         </fieldset>
       </form>

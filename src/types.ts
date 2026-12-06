@@ -44,6 +44,7 @@ export type Group = {
   department_id?: number
   name?: string
   student_count: number
+  revision?: number
 }
 
 export type Lecture = {

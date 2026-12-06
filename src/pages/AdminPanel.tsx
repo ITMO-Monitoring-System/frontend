@@ -6,6 +6,7 @@ import {
   useState,
   type FormEvent,
 } from 'react';
+import { isAxiosError } from 'axios';
 import { AuthContext } from '../contexts/AuthContext';
 import * as api from '../services/api';
 import type { Department, Group, Subject } from '../types';
@@ -189,6 +190,7 @@ export default function AdminPanel() {
   const [deptForm, setDeptForm] = useState({ code: '', name: '', alias: '' });
   const [expandedDepartment, setExpandedDepartment] = useState<number | null>(null);
   const [editingGroup, setEditingGroup] = useState<Group | null>(null);
+  const [groupNeedsRefresh, setGroupNeedsRefresh] = useState(false);
   const groupEditTrigger = useRef<HTMLButtonElement | null>(null);
   const [groupMode, setGroupMode] = useState<'single' | 'bulk'>('single');
   const [groupDept, setGroupDept] = useState('');
@@ -347,20 +349,29 @@ export default function AdminPanel() {
   const openGroupEditor = (group: Group, trigger: HTMLButtonElement) => {
     groupEditTrigger.current = trigger;
     setNotice(null);
+    setGroupNeedsRefresh(false);
     setEditingGroup(group);
   };
   const saveGroup = (code: string, departmentID: number) => {
-    if (!editingGroup || busy) return;
+    const revision = editingGroup?.revision;
+    if (!editingGroup || !revision || busy || groupNeedsRefresh) return;
     void run(async () => {
-      const { data } = await api.updateGroup(editingGroup.code, {
-        code,
-        department_id: departmentID,
-      });
-      if (bindGroup === editingGroup.code) {
-        setBindDept(String(data.department_id ?? departmentID));
-        setBindGroup(data.code);
+      try {
+        const { data } = await api.updateGroup(editingGroup.code, {
+          code,
+          department_id: departmentID,
+          expected_revision: revision,
+        });
+        if (bindGroup === editingGroup.code) {
+          setBindDept(String(data.department_id ?? departmentID));
+          setBindGroup(data.code);
+        }
+        setEditingGroup(null);
+      } catch (error) {
+        const errorCode = isAxiosError<{ code?: string }>(error) ? error.response?.data?.code : undefined;
+        if (errorCode === 'group_changed' || errorCode === 'group_not_found') setGroupNeedsRefresh(true);
+        throw error;
       }
-      setEditingGroup(null);
     }, 'Изменения группы сохранены.');
   };
   const current = sections.find((s) => s.id === section)!;
@@ -745,11 +756,21 @@ export default function AdminPanel() {
               group={editingGroup}
               departments={departments.data}
               busy={busy || departments.loading}
+              needsRefresh={groupNeedsRefresh}
               onSave={saveGroup}
               onCancel={() => {
                 setEditingGroup(null);
                 setNotice(null);
                 groupEditTrigger.current?.focus();
+              }}
+              onRefresh={() => {
+                if (bindGroup === editingGroup.code) {
+                  setBindGroup('');
+                  setBindIsu('');
+                }
+                setEditingGroup(null);
+                setNotice(null);
+                setRefresh((value) => value + 1);
               }}
             />
           )}
