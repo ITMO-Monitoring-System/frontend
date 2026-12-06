@@ -6,11 +6,13 @@ import {
   useState,
   type FormEvent,
 } from 'react';
+import { isAxiosError } from 'axios';
 import { AuthContext } from '../contexts/AuthContext';
 import * as api from '../services/api';
 import type { Department, Group, Subject } from '../types';
 import { apiError } from '../utils/apiError';
 import AdminBulkGroupForm from './AdminBulkGroupForm';
+import AdminGroupEditor from './AdminGroupEditor';
 import AdminRoleAssignment from './AdminRoleAssignment';
 import AdminSubjectRow from './AdminSubjectRow';
 import './admin.css';
@@ -84,11 +86,13 @@ function DepartmentGroups({
   department,
   refresh,
   busy,
+  onEdit,
   onOpen,
 }: {
   department: Department;
   refresh: number;
   busy: boolean;
+  onEdit: (group: Group, trigger: HTMLButtonElement) => void;
   onOpen: (group: Group) => void;
 }) {
   const [retry, setRetry] = useState(0);
@@ -140,6 +144,14 @@ function DepartmentGroups({
                   type="button"
                   className="admin-btn small"
                   disabled={busy}
+                  onClick={(event) => onEdit(group, event.currentTarget)}
+                >
+                  Изменить
+                </button>
+                <button
+                  type="button"
+                  className="admin-btn small"
+                  disabled={busy}
                   onClick={() => onOpen(group)}
                 >
                   Состав
@@ -177,6 +189,9 @@ export default function AdminPanel() {
   const deptCodeRef = useRef<HTMLInputElement>(null);
   const [deptForm, setDeptForm] = useState({ code: '', name: '', alias: '' });
   const [expandedDepartment, setExpandedDepartment] = useState<number | null>(null);
+  const [editingGroup, setEditingGroup] = useState<Group | null>(null);
+  const [groupNeedsRefresh, setGroupNeedsRefresh] = useState(false);
+  const groupEditTrigger = useRef<HTMLButtonElement | null>(null);
   const [groupMode, setGroupMode] = useState<'single' | 'bulk'>('single');
   const [groupDept, setGroupDept] = useState('');
   const [groupCode, setGroupCode] = useState('');
@@ -274,7 +289,10 @@ export default function AdminPanel() {
     setDeptForm({ code: '', name: '', alias: '' });
   };
   const switchSection = (value: Section) => {
-    if (value !== section) setEditingSubjectId(null);
+    if (value !== section) {
+      setEditingSubjectId(null);
+      setEditingGroup(null);
+    }
     setSection(value);
     setNotice(null);
   };
@@ -328,8 +346,37 @@ export default function AdminPanel() {
     setBindGroup(group.code);
     setBindIsu('');
   };
+  const openGroupEditor = (group: Group, trigger: HTMLButtonElement) => {
+    groupEditTrigger.current = trigger;
+    setNotice(null);
+    setGroupNeedsRefresh(false);
+    setEditingGroup(group);
+  };
+  const saveGroup = (code: string, departmentID: number) => {
+    const revision = editingGroup?.revision;
+    if (!editingGroup || !revision || busy || groupNeedsRefresh) return;
+    void run(async () => {
+      try {
+        const { data } = await api.updateGroup(editingGroup.code, {
+          code,
+          department_id: departmentID,
+          expected_revision: revision,
+        });
+        if (bindGroup === editingGroup.code) {
+          setBindDept(String(data.department_id ?? departmentID));
+          setBindGroup(data.code);
+        }
+        setEditingGroup(null);
+      } catch (error) {
+        const errorCode = isAxiosError<{ code?: string }>(error) ? error.response?.data?.code : undefined;
+        if (errorCode === 'group_changed' || errorCode === 'group_not_found') setGroupNeedsRefresh(true);
+        throw error;
+      }
+    }, 'Изменения группы сохранены.');
+  };
   const current = sections.find((s) => s.id === section)!;
   const isStudent = roles.includes('student');
+  const selectedGroup = groups.data.find(({ code }) => code === bindGroup);
 
   if (!auth?.user || auth.user.role !== 'admin')
     return <div className="no-access">Нет доступа</div>;
@@ -703,6 +750,31 @@ export default function AdminPanel() {
             </>
           )}
 
+          {editingGroup && (section === 'departments' || section === 'groups') && (
+            <AdminGroupEditor
+              key={editingGroup.code}
+              group={editingGroup}
+              departments={departments.data}
+              busy={busy || departments.loading}
+              needsRefresh={groupNeedsRefresh}
+              onSave={saveGroup}
+              onCancel={() => {
+                setEditingGroup(null);
+                setNotice(null);
+                groupEditTrigger.current?.focus();
+              }}
+              onRefresh={() => {
+                if (bindGroup === editingGroup.code) {
+                  setBindGroup('');
+                  setBindIsu('');
+                }
+                setEditingGroup(null);
+                setNotice(null);
+                setRefresh((value) => value + 1);
+              }}
+            />
+          )}
+
           {section === 'departments' && (
             <>
               <section className="admin-card">
@@ -848,6 +920,7 @@ export default function AdminPanel() {
                                 department={department}
                                 refresh={refresh}
                                 busy={busy}
+                                onEdit={openGroupEditor}
                                 onOpen={openGroup}
                               />
                             )}
@@ -983,20 +1056,33 @@ export default function AdminPanel() {
                   <>
                     <div className="admin-table-heading">
                       <h4>Группа {bindGroup}</h4>
-                      <button
-                        className="admin-btn danger small"
-                        disabled={busy}
-                        type="button"
-                        onClick={() => {
-                          if (confirm(`Удалить группу «${bindGroup}»?`))
-                            void run(async () => {
-                              await api.deleteGroup(bindGroup);
-                              setBindGroup('');
-                            }, 'Группа удалена');
-                        }}
-                      >
-                        Удалить группу
-                      </button>
+                      <div className="admin-actions">
+                        <button
+                          type="button"
+                          className="admin-btn small"
+                          disabled={busy || !selectedGroup}
+                          onClick={(event) => {
+                            if (selectedGroup) openGroupEditor(selectedGroup, event.currentTarget);
+                          }}
+                        >
+                          Изменить группу
+                        </button>
+                        <button
+                          className="admin-btn danger small"
+                          disabled={busy}
+                          type="button"
+                          onClick={() => {
+                            if (confirm(`Удалить группу «${bindGroup}»?`))
+                              void run(async () => {
+                                await api.deleteGroup(bindGroup);
+                                if (editingGroup?.code === bindGroup) setEditingGroup(null);
+                                setBindGroup('');
+                              }, 'Группа удалена');
+                          }}
+                        >
+                          Удалить группу
+                        </button>
+                      </div>
                     </div>
                     <form
                       onSubmit={(e) =>
