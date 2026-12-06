@@ -1,4 +1,11 @@
-import { useCallback, useContext, useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react';
 import { AuthContext } from '../contexts/AuthContext';
 import * as api from '../services/api';
 import type { Department, Group, Subject } from '../types';
@@ -73,6 +80,79 @@ function LoadState({ loading, error, empty }: { loading: boolean; error: string;
   return null;
 }
 
+function DepartmentGroups({
+  department,
+  refresh,
+  busy,
+  onOpen,
+}: {
+  department: Department;
+  refresh: number;
+  busy: boolean;
+  onOpen: (group: Group) => void;
+}) {
+  const [retry, setRetry] = useState(0);
+  const groups = useResource<Group[]>(
+    useCallback(
+      async () => (await api.listGroupsByDepartment(department.id)).data || [],
+      [department.id]
+    ),
+    refresh + retry,
+    []
+  );
+  if (groups.error)
+    return (
+      <>
+        <LoadState {...groups} empty={false} />
+        <button
+          type="button"
+          className="admin-btn small"
+          onClick={() => setRetry((value) => value + 1)}
+        >
+          Повторить загрузку
+        </button>
+      </>
+    );
+  if (groups.loading) return <LoadState {...groups} empty={false} />;
+  if (!groups.data.length) return <p className="admin-empty">В этом направлении пока нет групп.</p>;
+  return (
+    <table
+      className="admin-table admin-department-groups-table"
+      aria-label={`Группы направления ${department.name}`}
+    >
+      <thead>
+        <tr>
+          <th scope="col">Группа</th>
+          <th scope="col">Студентов</th>
+          <th scope="col">Действия</th>
+        </tr>
+      </thead>
+      <tbody>
+        {groups.data.map((group) => (
+          <tr key={group.code}>
+            <th scope="row" className="admin-code">
+              {group.code}
+            </th>
+            <td>{group.student_count ?? '—'}</td>
+            <td>
+              <div className="admin-actions">
+                <button
+                  type="button"
+                  className="admin-btn small"
+                  disabled={busy}
+                  onClick={() => onOpen(group)}
+                >
+                  Состав
+                </button>
+              </div>
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
 export default function AdminPanel() {
   const auth = useContext(AuthContext);
   const [section, setSection] = useState<Section>('users');
@@ -96,6 +176,7 @@ export default function AdminPanel() {
   const [editingDept, setEditingDept] = useState<number | null>(null);
   const deptCodeRef = useRef<HTMLInputElement>(null);
   const [deptForm, setDeptForm] = useState({ code: '', name: '', alias: '' });
+  const [expandedDepartment, setExpandedDepartment] = useState<number | null>(null);
   const [groupMode, setGroupMode] = useState<'single' | 'bulk'>('single');
   const [groupDept, setGroupDept] = useState('');
   const [groupCode, setGroupCode] = useState('');
@@ -241,6 +322,12 @@ export default function AdminPanel() {
       </select>
     </label>
   );
+  const openGroup = (group: Group) => {
+    switchSection('groups');
+    setBindDept(String(group.department_id ?? expandedDepartment ?? ''));
+    setBindGroup(group.code);
+    setBindIsu('');
+  };
   const current = sections.find((s) => s.id === section)!;
   const isStudent = roles.includes('student');
 
@@ -700,61 +787,75 @@ export default function AdminPanel() {
                 </h3>
                 <LoadState {...departments} empty={!departments.data.length} />
                 {!departments.loading && !departments.error && departments.data.length > 0 && (
-                  <div className="admin-table-scroll">
-                    <table className="admin-table">
-                      <thead>
-                        <tr>
-                          <th>Код</th>
-                          <th>Название</th>
-                          <th>Псевдоним</th>
-                          <th>Действия</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {departments.data.map((d) => (
-                          <tr key={d.id}>
-                            <td className="admin-code">{d.code}</td>
-                            <td>{d.name}</td>
-                            <td>{d.alias || '—'}</td>
-                            <td>
-                              <div className="admin-actions">
-                                <button
-                                  className="admin-btn small"
-                                  disabled={busy}
-                                  type="button"
-                                  onClick={() => {
-                                    setEditingDept(d.id);
-                                    setDeptForm({
-                                      code: d.code,
-                                      name: d.name,
-                                      alias: d.alias || '',
-                                    });
-                                    window.scrollTo({ top: 0, behavior: 'smooth' });
-                                  }}
-                                >
-                                  Изменить
-                                </button>
-                                <button
-                                  className="admin-btn danger small"
-                                  disabled={busy}
-                                  type="button"
-                                  onClick={() => {
-                                    if (confirm(`Удалить направление «${d.code} — ${d.name}»?`))
-                                      void run(async () => {
-                                        await api.deleteDepartment(d.id);
-                                        if (editingDept === d.id) resetDept();
-                                      }, 'Направление удалено');
-                                  }}
-                                >
-                                  Удалить
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <ul className="admin-department-list">
+                    {departments.data.map((department) => {
+                      const expanded = expandedDepartment === department.id;
+                      const groupsID = `department-groups-${department.id}`;
+                      return (
+                        <li key={department.id} className="admin-department-item">
+                          <div className="admin-department-summary">
+                            <div className="admin-department-label">
+                              <h4>{department.name}</h4>
+                              <span className="admin-code">{department.code}</span>
+                              {department.alias && <span>{department.alias}</span>}
+                            </div>
+                            <div className="admin-actions">
+                              <button
+                                className="admin-btn small admin-department-toggle"
+                                disabled={busy}
+                                type="button"
+                                aria-label={`Группы направления ${department.name}`}
+                                aria-expanded={expanded}
+                                aria-controls={groupsID}
+                                onClick={() => setExpandedDepartment(expanded ? null : department.id)}
+                              >
+                                Группы
+                              </button>
+                              <button
+                                className="admin-btn small"
+                                disabled={busy}
+                                type="button"
+                                aria-label={`Изменить направление ${department.name}`}
+                                onClick={() => {
+                                  setEditingDept(department.id);
+                                  const { code, name, alias } = department;
+                                  setDeptForm({ code, name, alias: alias || '' });
+                                  deptCodeRef.current?.scrollIntoView({ block: 'center' });
+                                }}
+                              >
+                                Изменить
+                              </button>
+                              <button
+                                className="admin-btn danger small"
+                                disabled={busy}
+                                type="button"
+                                aria-label={`Удалить направление ${department.name}`}
+                                onClick={() => {
+                                  if (confirm(`Удалить направление «${department.code} — ${department.name}»?`))
+                                    void run(async () => {
+                                      await api.deleteDepartment(department.id);
+                                      if (editingDept === department.id) resetDept();
+                                    }, 'Направление удалено');
+                                }}
+                              >
+                                Удалить
+                              </button>
+                            </div>
+                          </div>
+                          <div id={groupsID} className="admin-department-groups" hidden={!expanded}>
+                            {expanded && (
+                              <DepartmentGroups
+                                department={department}
+                                refresh={refresh}
+                                busy={busy}
+                                onOpen={openGroup}
+                              />
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
                 )}
               </section>
             </>
