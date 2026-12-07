@@ -1,5 +1,6 @@
 import { useCallback, useContext, useEffect, useRef, useState, type FormEvent } from 'react';
 import { isAxiosError } from 'axios';
+import { Link } from 'react-router-dom';
 import { AuthContext } from '../contexts/AuthContext';
 import * as api from '../services/api';
 import type { Department, Group, Subject } from '../types';
@@ -8,16 +9,15 @@ import AdminBulkGroupForm from './AdminBulkGroupForm';
 import AdminGroupEditor from './AdminGroupEditor';
 import AdminRoleAssignment from './AdminRoleAssignment';
 import AdminSubjectRow from './AdminSubjectRow';
+import { adminRoleNames as roleNames } from './adminRoles';
 import './admin.css';
 
 type Section = 'users' | 'departments' | 'groups' | 'subjects';
-type AdminUser = {
-  isu: string;
-  first_name: string;
-  last_name: string;
-  patronymic?: string;
-  group_code?: string;
-  roles: string[];
+type UsersPage = {
+  items: api.UserListItem[];
+  total: number | null;
+  hasNext: boolean;
+  bulkDeleteLimit: number | null;
 };
 const USERS_PAGE_SIZE = 50;
 function pluralizeUsers(count: number): string {
@@ -46,17 +46,11 @@ const sections: { id: Section; title: string; description: string; icon: string 
   { id: 'groups', title: 'Группы', description: 'Учебные группы и состав студентов', icon: '03' },
   { id: 'subjects', title: 'Предметы', description: 'Каталог учебных дисциплин', icon: '04' },
 ];
-const roleNames: Record<string, string> = {
-  admin: 'Администратор',
-  teacher: 'Преподаватель',
-  student: 'Студент',
-};
-
-function useResource<T>(loader: () => Promise<T>, refresh: number, initial: T) {
+function useResource<T>(loader: () => Promise<T>, refresh: number, initial: T, keepData = false) {
   const [state, setState] = useState({ data: initial, loading: true, error: '' });
   useEffect(() => {
     let active = true;
-    setState({ data: initial, loading: true, error: '' });
+    setState((current) => ({ data: keepData ? current.data : initial, loading: true, error: '' }));
     loader()
       .then((data) => {
         if (active) setState({ data, loading: false, error: '' });
@@ -74,7 +68,7 @@ function useResource<T>(loader: () => Promise<T>, refresh: number, initial: T) {
     };
     // The initial empty value is used only when the loader or refresh key changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loader, refresh]);
+  }, [loader, refresh, keepData]);
   const updateData = (update: (data: T) => T) => {
     setState((current) => ({ ...current, data: update(current.data) }));
   };
@@ -203,7 +197,10 @@ export default function AdminPanel() {
   const [roles, setRoles] = useState<string[]>(['student']);
   const [userDept, setUserDept] = useState('');
   const [userGroup, setUserGroup] = useState('');
-  const [roleSelection, setRoleSelection] = useState<{ user: AdminUser; revision: number }>();
+  const [roleSelection, setRoleSelection] = useState<{
+    user: api.UserListItem;
+    revision: number;
+  }>();
   const roleAssignmentRef = useRef<HTMLElement>(null);
   const [editingDept, setEditingDept] = useState<number | null>(null);
   const deptCodeRef = useRef<HTMLInputElement>(null);
@@ -249,23 +246,35 @@ export default function AdminPanel() {
     refresh,
     []
   );
-  const users = useResource<{ items: AdminUser[]; total: number }>(
+  const users = useResource<UsersPage>(
     useCallback(async () => {
+      const offset = usersPage * USERS_PAGE_SIZE;
       const { data } = await api.listUsers({
-        limit: USERS_PAGE_SIZE,
-        offset: usersPage * USERS_PAGE_SIZE,
+        limit: USERS_PAGE_SIZE + 1,
+        offset,
         role: usersRole || undefined,
         department_id: usersDept ? Number(usersDept) : undefined,
         group_code: usersGroup || undefined,
         sort: usersSort,
       });
-      return { items: data.users || [], total: data.total || 0 };
+      const items = data.users || [];
+      const total = data.total ?? null;
+      return {
+        items: items.slice(0, USERS_PAGE_SIZE),
+        total,
+        hasNext: total === null ? items.length > USERS_PAGE_SIZE : offset + USERS_PAGE_SIZE < total,
+        bulkDeleteLimit: data.bulk_delete_limit ?? null,
+      };
     }, [usersPage, usersRole, usersDept, usersGroup, usersSort]),
     refresh,
-    { items: [], total: 0 }
+    { items: [], total: null, hasNext: false, bulkDeleteLimit: null },
+    true
   );
+  const { bulkDeleteLimit, total: usersTotal } = users.data;
+  const hasUsersFilters = usersTotal !== null;
   const usersFilterGroups = useResource<Group[]>(
     useCallback(async () => {
+      if (!hasUsersFilters) return [];
       if (usersDept) {
         return (await api.listGroupsByDepartment(Number(usersDept))).data || [];
       }
@@ -281,7 +290,7 @@ export default function AdminPanel() {
       return perDepartment
         .flat()
         .sort((a, b) => a.code.localeCompare(b.code, 'ru', { numeric: true }));
-    }, [usersDept, departments.data]),
+    }, [hasUsersFilters, usersDept, departments.data]),
     refresh,
     []
   );
@@ -376,8 +385,12 @@ export default function AdminPanel() {
       {d.code} — {d.name}
     </option>
   ));
+  const currentISU = auth?.user?.isu;
+  const selectableUsers = users.data.items.filter((user) => user.isu !== currentISU);
   const allUsersOnPageSelected =
-    users.data.items.length > 0 && users.data.items.every((u) => selectedUserIsus.has(u.isu));
+    selectableUsers.length > 0 && selectableUsers.every((user) => selectedUserIsus.has(user.isu));
+  const exceedsBulkDeleteLimit =
+    bulkDeleteLimit !== null && selectedUserIsus.size > bulkDeleteLimit;
   const updateUsersRole = (value: string) => {
     setUsersRole(value);
     setUsersPage(0);
@@ -409,7 +422,7 @@ export default function AdminPanel() {
   const toggleSelectAllUsers = (checked: boolean) => {
     setSelectedUserIsus((current) => {
       const next = new Set(current);
-      users.data.items.forEach((u) => (checked ? next.add(u.isu) : next.delete(u.isu)));
+      selectableUsers.forEach((u) => (checked ? next.add(u.isu) : next.delete(u.isu)));
       return next;
     });
   };
@@ -423,7 +436,7 @@ export default function AdminPanel() {
   };
   const bulkDeleteSelectedUsers = async () => {
     const isus = Array.from(selectedUserIsus);
-    if (!isus.length || busy) return;
+    if (!bulkDeleteLimit || !isus.length || exceedsBulkDeleteLimit || users.loading || busy) return;
     if (!confirm(`Удалить ${isus.length} ${pluralizeUsers(isus.length)}? Действие необратимо.`))
       return;
     setBusy(true);
@@ -766,7 +779,8 @@ export default function AdminPanel() {
               <section className="admin-card">
                 <div className="admin-table-heading">
                   <h3>
-                    Список пользователей <span className="admin-count">{users.data.total}</span>
+                    Список пользователей{' '}
+                    {usersTotal !== null && <span className="admin-count">{usersTotal}</span>}
                   </h3>
                 </div>
                 <div className="admin-users-filters">
@@ -781,42 +795,46 @@ export default function AdminPanel() {
                       ))}
                     </select>
                   </label>
-                  <label>
-                    Направление
-                    <select
-                      value={usersDept}
-                      disabled={departments.loading || !!departments.error}
-                      onChange={(e) => updateUsersDept(e.target.value)}
-                    >
-                      <option value="">Все направления</option>
-                      {deptOptions}
-                    </select>
-                  </label>
-                  <label>
-                    Группа
-                    <select
-                      value={usersGroup}
-                      disabled={usersFilterGroups.loading || !!usersFilterGroups.error}
-                      onChange={(e) => updateUsersGroup(e.target.value)}
-                    >
-                      <option value="">Все группы</option>
-                      {usersFilterGroups.data.map((g) => (
-                        <option key={g.code} value={g.code}>
-                          {g.code}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>
-                    Сортировка
-                    <select value={usersSort} onChange={(e) => updateUsersSort(e.target.value)}>
-                      {USERS_SORT_OPTIONS.map((o) => (
-                        <option key={o.value} value={o.value}>
-                          {o.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  {hasUsersFilters && (
+                    <>
+                      <label>
+                        Направление
+                        <select
+                          value={usersDept}
+                          disabled={departments.loading || !!departments.error}
+                          onChange={(e) => updateUsersDept(e.target.value)}
+                        >
+                          <option value="">Все направления</option>
+                          {deptOptions}
+                        </select>
+                      </label>
+                      <label>
+                        Группа
+                        <select
+                          value={usersGroup}
+                          disabled={usersFilterGroups.loading || !!usersFilterGroups.error}
+                          onChange={(e) => updateUsersGroup(e.target.value)}
+                        >
+                          <option value="">Все группы</option>
+                          {usersFilterGroups.data.map((g) => (
+                            <option key={g.code} value={g.code}>
+                              {g.code}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        Сортировка
+                        <select value={usersSort} onChange={(e) => updateUsersSort(e.target.value)}>
+                          {USERS_SORT_OPTIONS.map((o) => (
+                            <option key={o.value} value={o.value}>
+                              {o.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
                   {(usersRole || usersDept || usersGroup || usersSort !== 'last_name') && (
                     <button
                       type="button"
@@ -833,9 +851,23 @@ export default function AdminPanel() {
                     {usersFilterGroups.error}
                   </p>
                 )}
-                {selectedUserIsus.size > 0 && (
+                {!users.loading && !users.error && bulkDeleteLimit === null && (
+                  <p className="admin-help">
+                    Профили и массовое удаление станут доступны после обновления сервера.
+                  </p>
+                )}
+                {bulkDeleteLimit !== null && selectedUserIsus.size > 0 && (
                   <div className="admin-bulk-bar">
-                    <span>Выбрано пользователей: {selectedUserIsus.size}</span>
+                    <div>
+                      <span>
+                        Выбрано пользователей: {selectedUserIsus.size}. Лимит: {bulkDeleteLimit}.
+                      </span>
+                      {exceedsBulkDeleteLimit && (
+                        <p className="admin-bulk-limit" role="status">
+                          Снимите часть выделения, чтобы удалить выбранных.
+                        </p>
+                      )}
+                    </div>
                     <div className="admin-actions">
                       <button
                         type="button"
@@ -848,7 +880,7 @@ export default function AdminPanel() {
                       <button
                         type="button"
                         className="admin-btn danger small"
-                        disabled={busy}
+                        disabled={busy || users.loading || exceedsBulkDeleteLimit}
                         onClick={bulkDeleteSelectedUsers}
                       >
                         Удалить выбранных
@@ -866,15 +898,17 @@ export default function AdminPanel() {
                     <table className="admin-table">
                       <thead>
                         <tr>
-                          <th className="admin-checkbox-col">
-                            <input
-                              type="checkbox"
-                              aria-label="Выбрать всех пользователей на странице"
-                              checked={allUsersOnPageSelected}
-                              disabled={busy}
-                              onChange={(e) => toggleSelectAllUsers(e.target.checked)}
-                            />
-                          </th>
+                          {bulkDeleteLimit !== null && (
+                            <th className="admin-checkbox-col">
+                              <input
+                                type="checkbox"
+                                aria-label="Выбрать всех доступных для удаления пользователей на странице"
+                                checked={allUsersOnPageSelected}
+                                disabled={busy || selectableUsers.length === 0}
+                                onChange={(e) => toggleSelectAllUsers(e.target.checked)}
+                              />
+                            </th>
+                          )}
                           <th>Пользователь</th>
                           <th>ИСУ</th>
                           <th>Группа</th>
@@ -887,17 +921,30 @@ export default function AdminPanel() {
                       <tbody>
                         {users.data.items.map((u) => (
                           <tr key={u.isu}>
-                            <td className="admin-checkbox-col">
-                              <input
-                                type="checkbox"
-                                aria-label={`Выбрать пользователя ${u.last_name} ${u.first_name} (${u.isu})`}
-                                checked={selectedUserIsus.has(u.isu)}
-                                disabled={busy}
-                                onChange={(e) => toggleSelectUser(u.isu, e.target.checked)}
-                              />
-                            </td>
+                            {bulkDeleteLimit !== null && (
+                              <td className="admin-checkbox-col">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Выбрать пользователя ${u.last_name} ${u.first_name} (${u.isu})`}
+                                  checked={selectedUserIsus.has(u.isu)}
+                                  disabled={busy || u.isu === currentISU}
+                                  onChange={(e) => toggleSelectUser(u.isu, e.target.checked)}
+                                />
+                              </td>
+                            )}
                             <td>
-                              {u.last_name} {u.first_name} {u.patronymic || ''}
+                              {bulkDeleteLimit !== null ? (
+                                <Link
+                                  className="admin-profile-link"
+                                  to={`/admin/users/profile?isu=${encodeURIComponent(u.isu)}`}
+                                >
+                                  {u.last_name} {u.first_name} {u.patronymic || ''}
+                                </Link>
+                              ) : (
+                                <>
+                                  {u.last_name} {u.first_name} {u.patronymic || ''}
+                                </>
+                              )}
                             </td>
                             <td className="admin-code">{u.isu}</td>
                             <td className="admin-code">{u.group_code || '—'}</td>
@@ -929,7 +976,11 @@ export default function AdminPanel() {
                                   Назначить роли
                                 </button>
                                 <button
-                                  disabled={busy}
+                                  disabled={
+                                    busy ||
+                                    u.isu === currentISU ||
+                                    (bulkDeleteLimit === null && u.roles.includes('admin'))
+                                  }
                                   className="admin-btn danger small"
                                   type="button"
                                   onClick={() => {
@@ -959,14 +1010,13 @@ export default function AdminPanel() {
                   </div>
                 )}
                 <div className="admin-pagination">
-                  <span>
-                    {users.data.total === 0
-                      ? 'Нет записей'
-                      : `${usersPage * USERS_PAGE_SIZE + 1}–${Math.min(
-                          users.data.total,
-                          (usersPage + 1) * USERS_PAGE_SIZE
-                        )} из ${users.data.total}`}
-                  </span>
+                  {!users.loading && !users.error && usersTotal !== null && (
+                    <span>
+                      {users.data.items.length === 0
+                        ? 'Нет записей'
+                        : `${usersPage * USERS_PAGE_SIZE + 1}–${usersPage * USERS_PAGE_SIZE + users.data.items.length} из ${usersTotal}`}
+                    </span>
+                  )}
                   <button
                     className="admin-btn small"
                     disabled={!usersPage || users.loading || busy}
@@ -977,9 +1027,7 @@ export default function AdminPanel() {
                   <span>Страница {usersPage + 1}</span>
                   <button
                     className="admin-btn small"
-                    disabled={
-                      users.loading || busy || (usersPage + 1) * USERS_PAGE_SIZE >= users.data.total
-                    }
+                    disabled={users.loading || busy || !!users.error || !users.data.hasNext}
                     onClick={() => setUsersPage((p) => p + 1)}
                   >
                     Далее

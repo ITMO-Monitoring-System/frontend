@@ -758,3 +758,33 @@ section.admin-bulk-feedback {
     min-width: 120px;
   }
 }
+
+.admin-bulk-limit {
+  margin: 4px 0 0;
+  color: #b91c1c;
+}
+
+.admin-profile-link {
+  color: #4338ca;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.admin-profile-fields {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 12px 24px;
+  margin-bottom: 0;
+}
+
+.admin-profile-fields dt {
+  color: #475569;
+  font-weight: 600;
+}
+
+.admin-profile-fields dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}

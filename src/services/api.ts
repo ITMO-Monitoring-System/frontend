@@ -134,8 +134,19 @@ export type ListUsersParams = {
   sort?: string;
 };
 
+type ListUsersResult = {
+  users: UserListItem[];
+  total?: number;
+  bulk_delete_limit?: number;
+};
+
 export const listUsers = (params?: ListUsersParams) =>
-  api.get<{ users: UserListItem[]; total: number }>('/api/users', { params });
+  api.get<ListUsersResult>('/api/users', { params });
+
+export type AdminUserProfile = UserListItem & { department_name?: string };
+
+export const getAdminUserProfile = (isu: string, signal?: AbortSignal) =>
+  api.get<AdminUserProfile>('/api/user/admin/profile', { params: { isu }, signal });
 
 export const getUser = (userId: string) => api.get<User>(`/users/${encodeURIComponent(userId)}`);
 export const deleteUser = (isu: string) => api.delete(`/api/users/${encodeURIComponent(isu)}`);
