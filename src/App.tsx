@@ -9,13 +9,15 @@ import StudentProfile from './components/StudentProfile'
 import HeaderBar from './components/HeaderBar'
 import './components/header-bar.css'
 import AdminPanel from './pages/AdminPanel'
+import AdminUserProfile from './pages/AdminUserProfile'
 
-const RequireAuth: React.FC<{ children: JSX.Element }> = ({ children }) => {
+const RequireAuth: React.FC<{ children: JSX.Element; adminOnly?: boolean }> = ({ children, adminOnly }) => {
   const ctx = useContext(AuthContext)
   if (!ctx) return <div>Loading...</div>
   const { user, loading } = ctx
   if (loading) return <div>Загрузка...</div>
   if (!user) return <Navigate to="/login" replace />
+  if (adminOnly && user.role !== 'admin') return <div className="no-access">Нет доступа</div>
   return children
 }
 
@@ -41,6 +43,14 @@ export default function App() {
           element={
             <RequireAuth>
               <Root />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/admin/users/profile"
+          element={
+            <RequireAuth adminOnly>
+              <AdminUserProfile />
             </RequireAuth>
           }
         />

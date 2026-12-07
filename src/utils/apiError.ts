@@ -4,7 +4,12 @@ export function apiError(error: unknown, fallback: string): string {
   if (!axios.isAxiosError(error)) return fallback;
   const status = error.response?.status;
   const message = error.response?.data?.error;
-  if (status === 409 && error.response?.data?.code === 'group_changed' && typeof message === 'string')
+  const code = error.response?.data?.code;
+  if (
+    status === 409 &&
+    (code === 'group_changed' || code === 'protected_user') &&
+    typeof message === 'string'
+  )
     return message;
   if (status === 409 && message === 'role already assigned')
     return 'Эта роль уже назначена пользователю.';
