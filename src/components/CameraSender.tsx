@@ -98,7 +98,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     const ctx = canvas.getContext('2d')
     if (!ctx) throw new Error('Не удалось подготовить изображение камеры')
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-    const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 1.0))
+    const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.85))
     if (!blob || signal.aborted) return
     const bytes = await blob.arrayBuffer()
     // This socket belongs to this capture. Never send an old JPEG to a new lecture.
