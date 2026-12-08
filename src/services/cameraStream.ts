@@ -1,11 +1,55 @@
 export type CameraStreamState = 'idle' | 'connecting' | 'sending' | 'error'
 
 export const CAMERA_STREAM_CONNECT_TIMEOUT_MS = 10_000
+export const CAMERA_SENDER_STATS_INTERVAL_MS = 10_000
+
+export type CameraCaptureStats = {
+  capture_calls: number
+  skipped_no_video: number
+  skipped_video_not_ready: number
+  skipped_socket_before_encode: number
+  skipped_socket_after_encode: number
+  skipped_queue_before_encode: number
+  skipped_queue_after_encode: number
+  skipped_aborted: number
+  encode_attempts: number
+  encode_completed: number
+  encode_errors: number
+  jpeg_empty: number
+  jpeg_encoded: number
+  jpeg_bytes_total: number
+  jpeg_bytes_last: number
+  jpeg_bytes_max: number
+  encode_ms_total: number
+  encode_ms_max: number
+  frames_sent: number
+  bytes_sent: number
+  buffered_amount_max: number
+  video_frame_callback_supported: boolean
+  video_frame_callbacks: number
+  video_frames_presented: number
+  video_first_frame_at_ms: number | null
+  video_last_frame_at_ms: number | null
+}
+
+function captureStats(): CameraCaptureStats {
+  return {
+    capture_calls: 0, skipped_no_video: 0, skipped_video_not_ready: 0,
+    skipped_socket_before_encode: 0, skipped_socket_after_encode: 0,
+    skipped_queue_before_encode: 0, skipped_queue_after_encode: 0, skipped_aborted: 0,
+    encode_attempts: 0, encode_completed: 0, encode_errors: 0, jpeg_empty: 0,
+    jpeg_encoded: 0, jpeg_bytes_total: 0, jpeg_bytes_last: 0, jpeg_bytes_max: 0,
+    encode_ms_total: 0, encode_ms_max: 0, frames_sent: 0, bytes_sent: 0,
+    buffered_amount_max: 0, video_frame_callback_supported: false,
+    video_frame_callbacks: 0, video_frames_presented: 0,
+    video_first_frame_at_ms: null, video_last_frame_at_ms: null,
+  }
+}
 
 type StreamOptions = {
   prepare: () => Promise<void>
   getUrl: () => string
-  capture: (socket: WebSocket, signal: AbortSignal) => Promise<void>
+  capture: (socket: WebSocket, signal: AbortSignal, stats: CameraCaptureStats) => Promise<void>
   onMessage: (event: MessageEvent) => void
   onStateChange: (state: CameraStreamState) => void
   onError: (message: string) => void
@@ -17,6 +61,18 @@ type StreamSession = {
   socket: WebSocket | null
   abort: AbortController
   interval: ReturnType<typeof setInterval> | null
+  statsInterval: ReturnType<typeof setInterval> | null
+  openedAt: number | null
+  reportSeq: number
+  scheduler: {
+    ticks: number
+    initial_capture_requests: number
+    skipped_capture_busy: number
+    skipped_socket_unavailable: number
+    capture_started: number
+    stats_send_errors: number
+  }
+  captureStats: CameraCaptureStats
   capturing: boolean
   detach: () => void
   serverError: string
@@ -89,6 +145,12 @@ export class CameraStream {
       socket: null,
       abort: new AbortController(),
       interval: null,
+      statsInterval: null,
+      openedAt: null,
+      reportSeq: 0,
+      scheduler: { ticks: 0, initial_capture_requests: 0, skipped_capture_busy: 0,
+        skipped_socket_unavailable: 0, capture_started: 0, stats_send_errors: 0 },
+      captureStats: captureStats(),
       capturing: false,
       detach: () => {},
       serverError: '',
@@ -157,6 +219,7 @@ export class CameraStream {
       await this.waitForOpen(session, socket)
       this.assertCurrent(session)
       this.setState('sending')
+      session.statsInterval = setInterval(() => this.sendStats(session), CAMERA_SENDER_STATS_INTERVAL_MS)
       this.schedule(session, true)
     } catch (error) {
       if (this.session === session) this.fail(session, error)
@@ -175,7 +238,7 @@ export class CameraStream {
         socket.removeEventListener('close', onClose)
         signal.removeEventListener('abort', onAbort)
         if (error) reject(error)
-        else resolve()
+        else { session.openedAt = performance.now(); resolve() }
       }
       const onOpen = () => finish()
       const onError = () => finish(new Error('Не удалось открыть WebSocket видеопотока: ошибка соединения'))
@@ -196,18 +259,48 @@ export class CameraStream {
 
   private schedule(session: StreamSession, immediately = false): void {
     if (session.interval !== null) clearInterval(session.interval)
-    const tick = () => {
-      if (this.session !== session || session.capturing || !this.isRunning()) return
+    const tick = (fromTimer = true) => {
+      if (this.session !== session || !this.isRunning()) return
+      if (fromTimer) session.scheduler.ticks++
+      else session.scheduler.initial_capture_requests++
+      if (session.capturing) { session.scheduler.skipped_capture_busy++; return }
       const socket = session.socket
-      if (!socket || socket.readyState !== 1) return
+      if (!socket || socket.readyState !== 1) { session.scheduler.skipped_socket_unavailable++; return }
       session.capturing = true
+      session.scheduler.capture_started++
       void Promise.resolve().then(() => {
         this.assertCurrent(session)
-        return this.options.capture(socket, session.abort.signal)
+        return this.options.capture(socket, session.abort.signal, session.captureStats)
       }).catch(error => this.fail(session, error)).finally(() => { session.capturing = false })
     }
     session.interval = setInterval(tick, Math.round(1000 / this.fps))
-    if (immediately) tick()
+    if (immediately) tick(false)
+  }
+
+  private sendStats(session: StreamSession): void {
+    const socket = session.socket
+    if (this.session !== session || session.abort.signal.aborted ||
+        session.openedAt === null || !socket || socket.readyState !== 1) return
+    const now = performance.now()
+    const stats = session.captureStats
+    stats.buffered_amount_max = Math.max(stats.buffered_amount_max, socket.bufferedAmount || 0)
+    const videoElapsed = stats.video_first_frame_at_ms === null ? 0 : now - stats.video_first_frame_at_ms
+    const report = {
+      type: 'camera_sender_stats', schema_version: 1, report_seq: session.reportSeq + 1,
+      uptime_ms: now - session.openedAt, selected_fps: this.fps,
+      scheduler: { ...session.scheduler, capture_in_progress: session.capturing },
+      capture: { ...stats,
+        video_observation_ms: videoElapsed,
+        video_fps: videoElapsed > 0 ? stats.video_frames_presented * 1000 / videoElapsed : null,
+        video_last_frame_age_ms: stats.video_last_frame_at_ms === null ? null : now - stats.video_last_frame_at_ms,
+      },
+    }
+    try {
+      socket.send(JSON.stringify(report))
+      session.reportSeq++
+      stats.buffered_amount_max = Math.max(stats.buffered_amount_max, socket.bufferedAmount || 0)
+    }
+    catch { session.scheduler.stats_send_errors++ }
   }
 
   private fail(session: StreamSession, error: unknown): void {
@@ -220,6 +313,7 @@ export class CameraStream {
 
   private release(session: StreamSession): void {
     if (session.interval !== null) clearInterval(session.interval)
+    if (session.statsInterval !== null) clearInterval(session.statsInterval)
     session.detach()
     session.abort.abort()
     const socket = session.socket

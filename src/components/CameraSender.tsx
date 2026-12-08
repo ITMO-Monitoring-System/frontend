@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback, useImperativeHandle, forwardRef } from 'react'
 import useCamera, { FULL_HD_HEIGHT, FULL_HD_WIDTH } from '../hooks/useCamera'
 import { CameraStream, isCameraStreamCancelled } from '../services/cameraStream'
-import type { CameraStreamState } from '../services/cameraStream'
+import type { CameraCaptureStats, CameraStreamState } from '../services/cameraStream'
 
 export type CameraSenderHandle = {
   prepare: (preferredLabel?: string) => Promise<void>
@@ -52,6 +52,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     error: cameraError, getCurrentStream,
   } = useCamera()
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const measuredSessionsRef = useRef(new WeakSet<AbortSignal>())
   const mountedRef = useRef(false)
   const [connectionState, setConnectionState] = useState<CameraStreamState>('idle')
   const [fps, setFps] = useState(initialFps)
@@ -77,9 +78,11 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     setLocalError('')
   }, [activeDeviceId, devices, openDevice, setActiveDeviceId])
 
-  const captureFrame = useCallback(async (socket: WebSocket, signal: AbortSignal) => {
+  const captureFrame = useCallback(async (socket: WebSocket, signal: AbortSignal, stats: CameraCaptureStats) => {
+    stats.capture_calls++
     const video = videoRef.current
-    if (!video || signal.aborted) return
+    if (signal.aborted) { stats.skipped_aborted++; return }
+    if (!video) { stats.skipped_no_video++; return }
     const stream = getCurrentStream()
     const track = stream?.getVideoTracks()[0]
     const settings = track?.getSettings() as
@@ -90,8 +93,29 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
       settings.resizeMode !== 'none' ||
       video.videoWidth !== FULL_HD_WIDTH || video.videoHeight !== FULL_HD_HEIGHT
     ) throw new Error('Поток камеры перестал выдавать Full HD 1920×1080 без масштабирования')
-    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return
-    if (socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 4_000_000) return
+    if (!measuredSessionsRef.current.has(signal)) {
+      measuredSessionsRef.current.add(signal)
+      stats.video_frame_callback_supported = typeof video.requestVideoFrameCallback === 'function'
+      if (stats.video_frame_callback_supported) {
+        let callbackId = 0
+        let firstPresented: number | null = null
+        const observeFrame = (now: number, metadata: VideoFrameCallbackMetadata) => {
+          if (signal.aborted) return
+          firstPresented ??= metadata.presentedFrames
+          stats.video_frame_callbacks++
+          stats.video_first_frame_at_ms ??= now
+          stats.video_last_frame_at_ms = now
+          stats.video_frames_presented = Math.max(0, metadata.presentedFrames - firstPresented)
+          callbackId = video.requestVideoFrameCallback(observeFrame)
+        }
+        callbackId = video.requestVideoFrameCallback(observeFrame)
+        signal.addEventListener('abort', () => video.cancelVideoFrameCallback?.(callbackId), { once: true })
+      }
+    }
+    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) { stats.skipped_video_not_ready++; return }
+    stats.buffered_amount_max = Math.max(stats.buffered_amount_max, socket.bufferedAmount)
+    if (socket.readyState !== WebSocket.OPEN) { stats.skipped_socket_before_encode++; return }
+    if (socket.bufferedAmount > 4_000_000) { stats.skipped_queue_before_encode++; return }
 
     const canvas = canvasRef.current ?? document.createElement('canvas')
     canvasRef.current = canvas
@@ -99,13 +123,37 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     if (canvas.height !== video.videoHeight) canvas.height = video.videoHeight
     const ctx = canvas.getContext('2d')
     if (!ctx) throw new Error('Не удалось подготовить изображение камеры')
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-    const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.85))
-    if (!blob || signal.aborted) return
-    const bytes = await blob.arrayBuffer()
+    let bytes: ArrayBuffer
+    const encodeStarted = performance.now()
+    stats.encode_attempts++
+    try {
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.85))
+      if (!blob) { stats.jpeg_empty++; return }
+      stats.jpeg_encoded++
+      stats.jpeg_bytes_total += blob.size
+      stats.jpeg_bytes_last = blob.size
+      stats.jpeg_bytes_max = Math.max(stats.jpeg_bytes_max, blob.size)
+      if (signal.aborted) { stats.skipped_aborted++; return }
+      bytes = await blob.arrayBuffer()
+      stats.encode_completed++
+    } catch (error) {
+      stats.encode_errors++
+      throw error
+    } finally {
+      const elapsed = performance.now() - encodeStarted
+      stats.encode_ms_total += elapsed
+      stats.encode_ms_max = Math.max(stats.encode_ms_max, elapsed)
+    }
     // This socket belongs to this capture. Never send an old JPEG to a new lecture.
-    if (!signal.aborted && socket.readyState === WebSocket.OPEN &&
-        socket.bufferedAmount + bytes.byteLength <= 4_000_000) socket.send(bytes)
+    if (signal.aborted) { stats.skipped_aborted++; return }
+    stats.buffered_amount_max = Math.max(stats.buffered_amount_max, socket.bufferedAmount)
+    if (socket.readyState !== WebSocket.OPEN) { stats.skipped_socket_after_encode++; return }
+    if (socket.bufferedAmount + bytes.byteLength > 4_000_000) { stats.skipped_queue_after_encode++; return }
+    socket.send(bytes)
+    stats.frames_sent++
+    stats.bytes_sent += bytes.byteLength
+    stats.buffered_amount_max = Math.max(stats.buffered_amount_max, socket.bufferedAmount)
   }, [getCurrentStream, videoRef])
 
   const callbacksRef = useRef({
@@ -128,7 +176,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
       if (runId) params.set('run_id', runId)
       return `${base}/ws/stream?${params}`
     },
-    capture: (socket, signal) => callbacksRef.current.captureFrame(socket, signal),
+    capture: (socket, signal, stats) => callbacksRef.current.captureFrame(socket, signal, stats),
     onMessage: event => {
       if (typeof event.data !== 'string') return
       try {

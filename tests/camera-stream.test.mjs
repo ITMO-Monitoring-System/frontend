@@ -8,6 +8,9 @@ class FakeSocket extends EventTarget {
   readyState = 0
   binaryType = 'blob'
   closeCalls = 0
+  bufferedAmount = 0
+  sent = []
+  send(data) { this.sent.push(data) }
   open() {
     this.readyState = 1
     this.dispatchEvent(new Event('open'))
@@ -251,4 +254,94 @@ test('late camera preparation failure after cancellation cannot affect a retry',
   await flush()
   assert.equal(stream.isRunning(), true)
   assert.deepEqual(errors, [])
+})
+
+test('sender reports actual ticks and busy-capture skips while encoding is still pending', async t => {
+  let finishCapture
+  const { stream, sockets, captures } = setup(t, {
+    capture: (socket, signal, stats) => {
+      captures.push({ socket, signal, stats })
+      stats.encode_attempts++
+      return new Promise(resolve => { finishCapture = resolve })
+    },
+  })
+  stream.setFps(15)
+  const started = stream.start()
+  await flush()
+  sockets[0].open()
+  await started
+  await flush()
+  t.mock.timers.tick(10_000)
+  await flush()
+  const [report] = sockets[0].sent.map(JSON.parse)
+  assert.equal(report.type, 'camera_sender_stats')
+  assert.equal(report.report_seq, 1)
+  assert.equal(report.selected_fps, 15)
+  assert.ok(report.uptime_ms >= 0)
+  assert.ok(report.scheduler.ticks > 0)
+  assert.equal(report.scheduler.ticks, report.scheduler.skipped_capture_busy)
+  assert.equal(report.scheduler.initial_capture_requests, 1)
+  assert.equal(report.scheduler.capture_started, 1)
+  assert.equal(report.capture.encode_attempts, 1)
+  assert.equal(captures.length, 1)
+  finishCapture()
+  await flush()
+})
+
+test('reconnect resets report numbers, scheduler and capture counters; late old capture stays isolated', async t => {
+  const oldStats = []
+  const { stream, sockets } = setup(t, {
+    capture: (_socket, _signal, stats) => {
+      oldStats.push(stats)
+      return new Promise(() => {})
+    },
+  })
+  let started = stream.start()
+  await flush()
+  sockets[0].open()
+  await started
+  await flush()
+  oldStats[0].frames_sent = 7
+  t.mock.timers.tick(10_000)
+  await flush()
+  t.mock.timers.tick(10_000)
+  await flush()
+  const firstReports = sockets[0].sent.map(JSON.parse)
+  assert.deepEqual(firstReports.map(report => report.report_seq), [1, 2])
+  assert.equal(firstReports[1].capture.frames_sent, 7)
+  stream.stop()
+  stream.setFps(1)
+  started = stream.start()
+  await flush()
+  sockets[1].open()
+  await started
+  await flush()
+  oldStats[0].frames_sent = 99
+  t.mock.timers.tick(10_000)
+  await flush()
+  const [reconnected] = sockets[1].sent.map(JSON.parse)
+  assert.equal(reconnected.report_seq, 1)
+  assert.equal(reconnected.selected_fps, 1)
+  assert.equal(reconnected.capture.frames_sent, 0)
+  assert.equal(reconnected.scheduler.capture_started, 1)
+  assert.equal(reconnected.scheduler.initial_capture_requests, 1)
+  assert.ok(reconnected.scheduler.ticks < firstReports[1].scheduler.ticks)
+  assert.equal(sockets[0].sent.length, 2)
+})
+
+test('sender distinguishes a tick skipped because the socket is unavailable', async t => {
+  const { stream, sockets } = setup(t)
+  const started = stream.start()
+  await flush()
+  sockets[0].open()
+  await started
+  await flush()
+  sockets[0].readyState = 2
+  t.mock.timers.tick(200)
+  await flush()
+  sockets[0].readyState = 1
+  t.mock.timers.tick(9_800)
+  await flush()
+  const [report] = sockets[0].sent.map(JSON.parse)
+  assert.equal(report.scheduler.skipped_socket_unavailable, 1)
 })
