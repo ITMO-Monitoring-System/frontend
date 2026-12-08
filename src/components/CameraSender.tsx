@@ -10,13 +10,15 @@ export type CameraSenderHandle = {
   isRunning: () => boolean
 }
 
+export type FaceTrack = { id: number; bbox: [number, number, number, number] }
+
 type Props = {
   getLectureId: () => number | null
   getRunId?: () => string | null
   frameWsBase?: string
   initialFps?: number
   onServerEvent?: (event: Record<string, unknown>) => void
-  onLocalDetections?: (faces: [number, number, number, number][], frameWh: [number, number], timestamp: number | null) => void
+  onLocalDetections?: (faces: [number, number, number, number][], frameWh: [number, number], timestamp: number | null, tracks?: FaceTrack[]) => void
   onStream?: (stream: MediaStream | null) => void
   onStateChange?: (state: CameraStreamState) => void
   onDeviceSelect?: () => void
@@ -133,7 +135,18 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
         const parsed = JSON.parse(event.data)
         if (parsed?.type === 'faces' && Array.isArray(parsed.faces)) {
           const frameWh: [number, number] = Array.isArray(parsed.frame_wh) ? parsed.frame_wh : [0, 0]
-          callbacksRef.current.onLocalDetections?.(parsed.faces, frameWh, Number.isFinite(parsed.ts) ? parsed.ts : null)
+          const tracks: FaceTrack[] | undefined = Array.isArray(parsed.tracks)
+            ? parsed.tracks.filter((value: unknown): value is FaceTrack => {
+              if (!value || typeof value !== 'object') return false
+              const track = value as Partial<FaceTrack>
+              return Number.isSafeInteger(track.id) && Number(track.id) > 0 &&
+                Array.isArray(track.bbox) && track.bbox.length === 4 &&
+                track.bbox.every(Number.isFinite) && track.bbox[2] > 0 && track.bbox[3] > 0
+            })
+            : undefined
+          callbacksRef.current.onLocalDetections?.(
+            parsed.faces, frameWh, Number.isFinite(parsed.ts) ? parsed.ts : null, tracks,
+          )
         } else if (parsed && typeof parsed === 'object') {
           callbacksRef.current.onServerEvent?.(parsed)
         }

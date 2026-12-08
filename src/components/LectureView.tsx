@@ -10,7 +10,7 @@ import LectureForm from './LectureForm'
 import { waitForLectureStatus } from '../utils/lectureStatusSync'
 import TeacherAnalytics from './TeacherAnalytics'
 import CameraSender from './CameraSender'
-import type { CameraSenderHandle } from './CameraSender'
+import type { CameraSenderHandle, FaceTrack } from './CameraSender'
 import type { CameraStreamState } from '../services/cameraStream'
 import { addObservation, presenceLabel } from '../utils/lecturePresence'
 import type { ObservationHistory } from '../utils/lecturePresence'
@@ -96,6 +96,8 @@ export default function LectureView() {
   const [detections, setDetections] = useState<Detection[]>([])
   // Локальные bbox-ы от face-tracking (нормализованные [x,y,w,h]) — все видимые лица, без user-инфы.
   const [localFaces, setLocalFaces] = useState<[number, number, number, number][]>([])
+  const localTracksRef = useRef(new Map<number, { bbox: FaceTrack['bbox']; lastSeen: number }>())
+  const faceExpiryTimerRef = useRef<number | null>(null)
   const [attendance, setAttendance] = useState<Record<string, AttendanceEntry>>({})
   const [status, setStatus] = useState<'idle'|'starting'|'running'|'stopping'|'error'|'stopped'>('idle')
   const [activeLectureId, setActiveLectureId] = useState<number | null>(null)
@@ -151,19 +153,46 @@ export default function LectureView() {
     }
   }, [])
 
+  const clearLocalFaces = useCallback(() => {
+    localTracksRef.current.clear()
+    if (faceExpiryTimerRef.current !== null) window.clearTimeout(faceExpiryTimerRef.current)
+    faceExpiryTimerRef.current = null
+    if (mountedRef.current) setLocalFaces([])
+  }, [])
+
+  const refreshLocalFaces = useCallback(function refresh() {
+    const now = performance.now()
+    let nextExpiry = Infinity
+    for (const [id, track] of localTracksRef.current) {
+      const expiresAt = track.lastSeen + 350
+      if (expiresAt <= now) localTracksRef.current.delete(id)
+      else nextExpiry = Math.min(nextExpiry, expiresAt)
+    }
+    setLocalFaces([...localTracksRef.current.values()].map(track => track.bbox))
+    if (faceExpiryTimerRef.current !== null) window.clearTimeout(faceExpiryTimerRef.current)
+    faceExpiryTimerRef.current = Number.isFinite(nextExpiry)
+      ? window.setTimeout(refresh, Math.max(0, nextExpiry - now))
+      : null
+  }, [])
+
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      clearLocalFaces()
       closeEventsWs()
       if (rafIdRef.current !== null) { window.cancelAnimationFrame(rafIdRef.current); rafIdRef.current = null }
     }
-  }, [closeEventsWs])
+  }, [closeEventsWs, clearLocalFaces])
 
   useEffect(() => {
     const video = videoRef.current
     const canvas = canvasRef.current
-    if (!canvas || !video || !hasFrame) return
+    if (!canvas) return
+    if (!video || !hasFrame) {
+      canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height)
+      return
+    }
     const rect = video.getBoundingClientRect()
     const dpr = window.devicePixelRatio || 1
     canvas.style.width = rect.width + 'px'
@@ -398,26 +427,39 @@ export default function LectureView() {
 
   // MediaStream от CameraSender — кладём в локальный <video> для отображения.
   const handleStream = useCallback((stream: MediaStream | null) => {
+    if (!stream) {
+      clearLocalFaces()
+      setDetections([])
+    }
     const v = videoRef.current
     if (!v) return
     if (v.srcObject !== stream) {
       v.srcObject = stream
     }
     setHasFrame(Boolean(stream))
-  }, [])
+  }, [clearLocalFaces])
 
   // Локальные bbox-ы лиц от face-tracking — рисуются canvas-overlay поверх <video>.
   const handleLocalDetections = useCallback((
     faces: [number, number, number, number][],
     _frameWh: [number, number],
     timestamp: number | null,
+    tracks?: FaceTrack[],
   ) => {
     if (timestamp !== null && timestamp !== lastFrameTimestamp.current) {
       lastFrameTimestamp.current = timestamp
       setLastFrameReceivedAt(Date.now())
     }
-    setLocalFaces(faces)
-  }, [])
+    if (tracks === undefined) {
+      // Older tracking servers have no stable IDs: preserve the faces-only protocol.
+      clearLocalFaces()
+      setLocalFaces(faces)
+      return
+    }
+    const now = performance.now()
+    for (const { id, bbox } of tracks) localTracksRef.current.set(id, { bbox, lastSeen: now })
+    refreshLocalFaces()
+  }, [clearLocalFaces, refreshLocalFaces])
 
   // JSON events from face-tracking via CameraSender WebSocket
   const handleServerEvent = useCallback((event: Record<string, unknown>) => {
@@ -434,15 +476,17 @@ export default function LectureView() {
 
   const handleCameraState = useCallback((state: CameraStreamState) => {
     if (state !== 'sending') {
+      clearLocalFaces()
+      pendingDetectionsRef.current = null
+      setDetections([])
       lastFrameTimestamp.current = null
       if (mountedRef.current) setLastFrameReceivedAt(null)
     }
     if (sessionActionRef.current || currentLectureId.current === null) return
     if (state === 'error' || state === 'idle') {
       setStatus('error')
-      setLocalFaces([])
     }
-  }, [])
+  }, [clearLocalFaces])
 
   const connectEventsWs = () => {
     if (!mountedRef.current || subscriptionsRef.current.size === 0) return null
@@ -624,7 +668,7 @@ export default function LectureView() {
     finally {
       sessionActionRef.current = null
       setDetections([])
-      setLocalFaces([])
+      clearLocalFaces()
       lastFrameTimestamp.current = null
       setLastFrameReceivedAt(null)
       if (videoRef.current) videoRef.current.srcObject = null
