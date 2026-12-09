@@ -3,19 +3,22 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
+import { canQueueJpeg, JPEG_QUEUE_BUDGET, JPEG_SINGLE_FRAME_LIMIT } from '../src/services/cameraStream.ts'
 
 // Execute the actual TSX components and their canvas effects with a deterministic
 // hook/timer host. No camera, browser permissions or network is needed for these tests.
-function renderComponent(file, extraModules = {}, props = {}) {
+function renderComponent(file, extraModules = {}, props = {}, host = {}) {
   let now = 0, nextTimer = 1, cursor = 0, dirty = true, tree
   const slots = [], pendingEffects = [], timers = new Map(), strokes = []
   const context = {
+    drawImage() { host.onDraw?.() },
     setTransform() {}, clearRect() { strokes.length = 0 },
     strokeRect(...box) { strokes.push(box) },
     measureText() { return { width: 10 } }, fillRect() {}, fillText() {},
   }
-  const canvas = { style: {}, width: 0, height: 0, getContext: () => context }
+  const canvas = { style: {}, width: 0, height: 0, getContext: () => context, toBlob: callback => host.toBlob?.(callback) }
   const video = { srcObject: null, getBoundingClientRect: () => ({ width: 1920, height: 1080 }) }
+  Object.assign(video, host.video)
   const changed = (a, b) => !a || !b || a.length !== b.length || a.some((x, i) => !Object.is(x, b[i]))
   const hooks = {
     useState(initial) {
@@ -72,6 +75,8 @@ function renderComponent(file, extraModules = {}, props = {}) {
     exports, require: name => modules[name] ?? {}, window, console, Date,
     performance: { now: () => now }, setTimeout, clearTimeout: window.clearTimeout,
     URLSearchParams, AbortController,
+    document: { createElement: () => canvas }, HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
+    WebSocket: { OPEN: 1 },
   }, { filename: file })
   const nodes = []
   function visit(node) {
@@ -82,20 +87,24 @@ function renderComponent(file, extraModules = {}, props = {}) {
     if (node.type === 'canvas' && node.props.ref) node.props.ref.current = canvas
     visit(node.props?.children)
   }
+  function renderOnly() {
+    dirty = false; cursor = 0; nodes.length = 0
+    tree = exports.default(props)
+    visit(tree)
+  }
+  function flushEffects() { pendingEffects.splice(0).forEach(effect => effect()) }
   function flush() {
     for (let count = 0; dirty || pendingEffects.length; count++) {
       assert.ok(count < 30, 'render loop must settle')
-      dirty = false; cursor = 0; nodes.length = 0
-      tree = exports.default(props)
-      visit(tree)
-      pendingEffects.splice(0).forEach(effect => effect())
+      if (dirty) renderOnly()
+      flushEffects()
     }
   }
   flush()
   return {
     strokes,
     camera: () => nodes.find(node => node.type === 'CameraSender').props,
-    flush,
+    flush, renderOnly, flushEffects,
     tick(ms) {
       const until = now + ms
       while (true) {
@@ -211,3 +220,85 @@ test('CameraSender forwards validated tracks, empty tracks and legacy faces', t 
   send({ faces: [box] })
   assert.equal(received[2][3], null) // JSON array representation of undefined.
 })
+
+test('only drawing fresh boxes records latency; holding and empty results do not', t => {
+  const view = overlay(t)
+  let draws = 0
+  view.camera().onLocalDetections([box], [1920, 1080], 1, [{ id: 1, bbox: box }], () => draws++)
+  view.flush()
+  assert.equal(draws, 1)
+  view.tick(100)
+  view.camera().onLocalDetections([], [1920, 1080], 2, [], () => draws++)
+  view.flush()
+  view.tick(350)
+  assert.equal(draws, 1)
+})
+
+
+for (const scenario of ['before', 'after', 'large', 'too_large', 'aborted']) {
+  test(`actual JPEG capture checks the queue ${scenario}`, async t => {
+    let controller, complete, draws = 0
+    const sent = [], timings = []
+    const socket = { readyState: 1, bufferedAmount: scenario === 'before' ? 500_000 : 0,
+      send: data => sent.push(data) }
+    const signal = new AbortController()
+    const stats = new Proxy({ jpeg_bytes_last: 400_000 }, {
+      get: (target, key) => target[key] ?? 0,
+    })
+    const stream = { active: true, getVideoTracks: () => [{ readyState: 'live',
+      getSettings: () => ({ width: 1920, height: 1080, resizeMode: 'none' }) }] }
+    const camera = { videoRef: { current: null }, devices: [], activeDeviceId: '', cameraMode: null,
+      closeStream() {}, getCurrentStream: () => stream }
+    const view = renderComponent('../src/components/CameraSender.tsx', {
+      '../hooks/useCamera': { __esModule: true, default: () => camera, FULL_HD_WIDTH: 1920, FULL_HD_HEIGHT: 1080 },
+      '../services/cameraStream': {
+        CameraStream: class { constructor(options) { controller = options } stop() {} setFps() {} },
+        JPEG_QUEUE_BUDGET, JPEG_SINGLE_FRAME_LIMIT, canQueueJpeg,
+      },
+    }, { getLectureId: () => 1 }, {
+      video: { srcObject: stream, videoWidth: 1920, videoHeight: 1080, readyState: 2 },
+      onDraw: () => draws++, toBlob: callback => { complete = callback },
+    })
+    t.after(() => view.unmount())
+    const capture = controller.capture(socket, signal.signal, stats, { sent: (...args) => timings.push(args) })
+    if (scenario !== 'before') {
+      const size = scenario === 'too_large' ? 4_000_001 : 900_000
+      if (scenario === 'after') socket.bufferedAmount = 1
+      if (scenario === 'aborted') signal.abort()
+      complete({ size, arrayBuffer: async () => new ArrayBuffer(size) })
+    }
+    await capture
+    assert.equal(draws, scenario === 'before' ? 0 : 1)
+    assert.equal(sent.length, scenario === 'large' ? 1 : 0)
+    assert.equal(timings.length, sent.length)
+    if (scenario === 'before') assert.equal(stats.skipped_queue_before_encode, 1)
+    if (scenario === 'after' || scenario === 'too_large') assert.equal(stats.skipped_queue_after_encode, 1)
+    if (scenario === 'too_large') {
+      // A single oversized JPEG must not prevent encoding all subsequent frames.
+      const retry = controller.capture(socket, signal.signal, stats, { sent() {} })
+      complete({ size: 400_000, arrayBuffer: async () => new ArrayBuffer(400_000) })
+      await retry
+      assert.equal(sent.length, 1)
+    }
+  })
+}
+
+
+for (const nextIsEmpty of [false, true]) {
+  test(`overlay latency belongs to the committed boxes when a ${nextIsEmpty ? 'empty' : 'new'} response arrives before the effect`, t => {
+    const view = overlay(t)
+    const samples = []
+    const moved = [0.4, 0.3, 0.1, 0.1]
+    view.camera().onLocalDetections([box], [1920, 1080], 1, [{ id: 1, bbox: box }], () => samples.push('first'))
+    view.renderOnly() // First observation committed; its canvas effect has not run yet.
+    view.camera().onLocalDetections(nextIsEmpty ? [] : [moved], [1920, 1080], 2,
+      nextIsEmpty ? [] : [{ id: 1, bbox: moved }], () => samples.push('second'))
+    view.flushEffects()
+    assert.deepEqual(view.strokes, [pixels(box)])
+    assert.deepEqual(samples, ['first'])
+    view.flush()
+    assert.deepEqual(samples, nextIsEmpty ? ['first'] : ['first', 'second'])
+    view.tick(350)
+    assert.deepEqual(samples, nextIsEmpty ? ['first'] : ['first', 'second'])
+  })
+}

@@ -82,6 +82,11 @@ type AttendanceObservation = Omit<AttendanceEntry, 'history'> & {
   runId: string | null
 }
 
+type LocalOverlay = {
+  faces: FaceTrack['bbox'][]
+  markRendered?: () => void
+}
+
 export default function LectureView() {
   const auth = useContext(AuthContext)
   const user = auth?.user ?? null
@@ -95,7 +100,9 @@ export default function LectureView() {
   const [hasFrame, setHasFrame] = useState<boolean>(false)
   const [detections, setDetections] = useState<Detection[]>([])
   // Локальные bbox-ы от face-tracking (нормализованные [x,y,w,h]) — все видимые лица, без user-инфы.
-  const [localFaces, setLocalFaces] = useState<[number, number, number, number][]>([])
+  // Boxes and their timing callback must be committed as one React snapshot.
+  const [localOverlay, setLocalOverlay] = useState<LocalOverlay>({ faces: [] })
+  const drawnOverlayRef = useRef<LocalOverlay | null>(null)
   const localTracksRef = useRef(new Map<number, { bbox: FaceTrack['bbox']; lastSeen: number }>())
   const faceExpiryTimerRef = useRef<number | null>(null)
   const [attendance, setAttendance] = useState<Record<string, AttendanceEntry>>({})
@@ -157,10 +164,10 @@ export default function LectureView() {
     localTracksRef.current.clear()
     if (faceExpiryTimerRef.current !== null) window.clearTimeout(faceExpiryTimerRef.current)
     faceExpiryTimerRef.current = null
-    if (mountedRef.current) setLocalFaces([])
+    if (mountedRef.current) setLocalOverlay({ faces: [] })
   }, [])
 
-  const refreshLocalFaces = useCallback(function refresh() {
+  const refreshLocalFaces = useCallback(function refresh(markRendered?: () => void) {
     const now = performance.now()
     let nextExpiry = Infinity
     for (const [id, track] of localTracksRef.current) {
@@ -168,7 +175,7 @@ export default function LectureView() {
       if (expiresAt <= now) localTracksRef.current.delete(id)
       else nextExpiry = Math.min(nextExpiry, expiresAt)
     }
-    setLocalFaces([...localTracksRef.current.values()].map(track => track.bbox))
+    setLocalOverlay({ faces: [...localTracksRef.current.values()].map(track => track.bbox), markRendered })
     if (faceExpiryTimerRef.current !== null) window.clearTimeout(faceExpiryTimerRef.current)
     faceExpiryTimerRef.current = Number.isFinite(nextExpiry)
       ? window.setTimeout(refresh, Math.max(0, nextExpiry - now))
@@ -194,6 +201,7 @@ export default function LectureView() {
       return
     }
     const rect = video.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return
     const dpr = window.devicePixelRatio || 1
     canvas.style.width = rect.width + 'px'
     canvas.style.height = rect.height + 'px'
@@ -208,9 +216,14 @@ export default function LectureView() {
     // Координаты приходят нормализованными относительно отправляемого кадра.
     ctx.lineWidth = 1.5
     ctx.strokeStyle = '#00FF66'
-    localFaces.forEach(([rx, ry, rw, rh]) => {
+    localOverlay.faces.forEach(([rx, ry, rw, rh]) => {
       ctx.strokeRect(rx * rect.width, ry * rect.height, rw * rect.width, rh * rect.height)
     })
+
+    if (localOverlay.faces.length && drawnOverlayRef.current !== localOverlay) {
+      drawnOverlayRef.current = localOverlay
+      localOverlay.markRendered?.()
+    }
 
     // Backend detections поверх — толстая рамка с user-меткой.
     detections.forEach(d => {
@@ -232,7 +245,7 @@ export default function LectureView() {
       ctx.fillStyle = 'white'
       ctx.fillText(label, x + 4, y - 4)
     })
-  }, [detections, localFaces, hasFrame])
+  }, [detections, localOverlay, hasFrame])
 
   useEffect(() => {
     if (activeLectureId === null) return
@@ -445,6 +458,7 @@ export default function LectureView() {
     _frameWh: [number, number],
     timestamp: number | null,
     tracks?: FaceTrack[],
+    markRendered?: () => void,
   ) => {
     if (timestamp !== null && timestamp !== lastFrameTimestamp.current) {
       lastFrameTimestamp.current = timestamp
@@ -453,12 +467,12 @@ export default function LectureView() {
     if (tracks === undefined) {
       // Older tracking servers have no stable IDs: preserve the faces-only protocol.
       clearLocalFaces()
-      setLocalFaces(faces)
+      setLocalOverlay({ faces, markRendered: faces.length ? markRendered : undefined })
       return
     }
     const now = performance.now()
     for (const { id, bbox } of tracks) localTracksRef.current.set(id, { bbox, lastSeen: now })
-    refreshLocalFaces()
+    refreshLocalFaces(tracks.length ? markRendered : undefined)
   }, [clearLocalFaces, refreshLocalFaces])
 
   // JSON events from face-tracking via CameraSender WebSocket

@@ -345,3 +345,51 @@ test('sender distinguishes a tick skipped because the socket is unavailable', as
   const [report] = sockets[0].sent.map(JSON.parse)
   assert.equal(report.scheduler.skipped_socket_unavailable, 1)
 })
+
+test('JPEG budget reserves the last encoded size and allows one bounded oversized frame only on an empty socket', async () => {
+  const { canQueueJpeg } = await import('../src/services/cameraStream.ts')
+  assert.equal(canQueueJpeg(500_000, 400_000), false)
+  assert.equal(canQueueJpeg(400_000, 400_000), true)
+  assert.equal(canQueueJpeg(0, 900_000), true)
+  assert.equal(canQueueJpeg(1, 900_000), false)
+  assert.equal(canQueueJpeg(0, 4_000_001), false)
+})
+
+test('timing separates results from fresh overlay draws and bounds unanswered frames', async () => {
+  const { CameraFrameTiming } = await import('../src/services/cameraStream.ts')
+  const timing = new CameraFrameTiming()
+  timing.sent(1, performance.now())
+  const draw = timing.result(1)
+  assert.equal(timing.report().result.samples, 1)
+  assert.equal(timing.report().overlay.samples, 0) // Empty faces need not call draw.
+  draw(); draw()
+  assert.equal(timing.report().overlay.samples, 1)
+  assert.equal(timing.result(1), undefined)
+  for (let seq = 2; seq <= 302; seq++) timing.sent(seq, performance.now())
+  assert.equal(timing.report().pending_results, 256)
+  assert.equal(timing.report().frames_without_response, 301)
+  const staleDraw = timing.result(302)
+  timing.reset(); staleDraw()
+  assert.equal(timing.report().overlay.samples, 1)
+})
+
+test('a faces result is correlated per socket; reconnect discards pending latency and stale renders', async t => {
+  let draw
+  const { stream, sockets } = setup(t, {
+    capture: async (_socket, _signal, stats, timing) => {
+      timing.sent(++stats.frames_sent, performance.now())
+    },
+    onMessage: (_event, markRendered) => { draw = markRendered },
+  })
+  let started = stream.start(); await flush(); sockets[0].open(); await started; await flush()
+  sockets[0].message(JSON.stringify({ type: 'faces', input_sequence: 1, faces: [] }))
+  const stale = draw
+  stream.stop()
+  started = stream.start(); await flush(); sockets[1].open(); await started; await flush()
+  stale()
+  t.mock.timers.tick(10_000); await flush()
+  const report = JSON.parse(sockets[1].sent[0])
+  assert.equal(report.latency.result.samples, 0)
+  assert.equal(report.latency.overlay.samples, 0)
+  assert.ok(report.latency.frames_without_response > 0)
+})

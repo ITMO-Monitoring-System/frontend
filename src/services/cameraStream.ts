@@ -3,6 +3,75 @@ export type CameraStreamState = 'idle' | 'connecting' | 'sending' | 'error'
 export const CAMERA_STREAM_CONNECT_TIMEOUT_MS = 10_000
 export const CAMERA_SENDER_STATS_INTERVAL_MS = 10_000
 
+export const JPEG_QUEUE_BUDGET = 850_000
+export const JPEG_SINGLE_FRAME_LIMIT = 4_000_000
+
+export function canQueueJpeg(buffered: number, bytes: number): boolean {
+  return bytes <= JPEG_SINGLE_FRAME_LIMIT &&
+    (buffered + bytes <= JPEG_QUEUE_BUDGET || buffered === 0)
+}
+
+// All times use the browser's monotonic clock; no clock synchronization is needed.
+export class CameraFrameTiming {
+  private pending = new Map<number, number>()
+  private results: number[] = []
+  private renders: number[] = []
+  private expired = 0
+  private active = true
+  private readonly limit = 256
+
+  sent(sequence: number, capturedAt: number): void {
+    this.expire()
+    while (this.pending.size >= this.limit) {
+      this.pending.delete(this.pending.keys().next().value!)
+      this.expired++
+    }
+    this.pending.set(sequence, capturedAt)
+  }
+
+  result(sequence: number): (() => void) | undefined {
+    this.expire()
+    const capturedAt = this.pending.get(sequence)
+    if (capturedAt === undefined) return
+    this.pending.delete(sequence)
+    this.sample(this.results, performance.now() - capturedAt)
+    let rendered = false
+    return () => {
+      if (!this.active || rendered) return
+      rendered = true
+      this.sample(this.renders, performance.now() - capturedAt)
+    }
+  }
+
+  reset(): void { this.active = false; this.pending.clear() }
+
+  report() {
+    this.expire()
+    const percentiles = (values: number[]) => {
+      const sorted = [...values].sort((a, b) => a - b)
+      const at = (p: number) => sorted.length ? sorted[Math.ceil(sorted.length * p) - 1] : null
+      return { samples: sorted.length, p50_ms: at(0.5), p95_ms: at(0.95) }
+    }
+    return { result: percentiles(this.results), overlay: percentiles(this.renders),
+      frames_without_response: this.expired + this.pending.size,
+      pending_results: this.pending.size, expired_results: this.expired }
+  }
+
+  private expire(): void {
+    const now = performance.now()
+    for (const [sequence, capturedAt] of this.pending) {
+      if (now - capturedAt < 10_000) break
+      this.pending.delete(sequence)
+      this.expired++
+    }
+  }
+
+  private sample(values: number[], value: number): void {
+    values.push(value)
+    if (values.length > 1024) values.shift()
+  }
+}
+
 export type CameraCaptureStats = {
   capture_calls: number
   skipped_no_video: number
@@ -49,8 +118,8 @@ function captureStats(): CameraCaptureStats {
 type StreamOptions = {
   prepare: () => Promise<void>
   getUrl: () => string
-  capture: (socket: WebSocket, signal: AbortSignal, stats: CameraCaptureStats) => Promise<void>
-  onMessage: (event: MessageEvent) => void
+  capture: (socket: WebSocket, signal: AbortSignal, stats: CameraCaptureStats, timing: CameraFrameTiming) => Promise<void>
+  onMessage: (event: MessageEvent, markRendered?: () => void) => void
   onStateChange: (state: CameraStreamState) => void
   onError: (message: string) => void
   createSocket?: (url: string) => WebSocket
@@ -73,6 +142,7 @@ type StreamSession = {
     stats_send_errors: number
   }
   captureStats: CameraCaptureStats
+  timing: CameraFrameTiming
   capturing: boolean
   detach: () => void
   serverError: string
@@ -151,6 +221,7 @@ export class CameraStream {
       scheduler: { ticks: 0, initial_capture_requests: 0, skipped_capture_busy: 0,
         skipped_socket_unavailable: 0, capture_started: 0, stats_send_errors: 0 },
       captureStats: captureStats(),
+      timing: new CameraFrameTiming(),
       capturing: false,
       detach: () => {},
       serverError: '',
@@ -199,7 +270,14 @@ export class CameraStream {
       const onMessage = (event: MessageEvent) => {
         if (this.session !== session) return
         session.serverError = serverErrorFromMessage(event) || session.serverError
-        this.options.onMessage(event)
+        let markRendered: (() => void) | undefined
+        try {
+          const payload = JSON.parse(event.data)
+          if (payload?.type === 'faces' && Number.isSafeInteger(payload.input_sequence)) {
+            markRendered = session.timing.result(payload.input_sequence)
+          }
+        } catch { /* Binary/legacy messages have no timing correlation. */ }
+        this.options.onMessage(event, markRendered)
       }
       const onClose = (event: CloseEvent) => {
         if (this.isRunning()) this.fail(session, new Error(describeClose(event, session.serverError)))
@@ -270,7 +348,7 @@ export class CameraStream {
       session.scheduler.capture_started++
       void Promise.resolve().then(() => {
         this.assertCurrent(session)
-        return this.options.capture(socket, session.abort.signal, session.captureStats)
+        return this.options.capture(socket, session.abort.signal, session.captureStats, session.timing)
       }).catch(error => this.fail(session, error)).finally(() => { session.capturing = false })
     }
     session.interval = setInterval(tick, Math.round(1000 / this.fps))
@@ -286,9 +364,10 @@ export class CameraStream {
     stats.buffered_amount_max = Math.max(stats.buffered_amount_max, socket.bufferedAmount || 0)
     const videoElapsed = stats.video_first_frame_at_ms === null ? 0 : now - stats.video_first_frame_at_ms
     const report = {
-      type: 'camera_sender_stats', schema_version: 1, report_seq: session.reportSeq + 1,
+      type: 'camera_sender_stats', schema_version: 2, report_seq: session.reportSeq + 1,
       uptime_ms: now - session.openedAt, selected_fps: this.fps,
       scheduler: { ...session.scheduler, capture_in_progress: session.capturing },
+      latency: session.timing.report(),
       capture: { ...stats,
         video_observation_ms: videoElapsed,
         video_fps: videoElapsed > 0 ? stats.video_frames_presented * 1000 / videoElapsed : null,
@@ -314,6 +393,7 @@ export class CameraStream {
   private release(session: StreamSession): void {
     if (session.interval !== null) clearInterval(session.interval)
     if (session.statsInterval !== null) clearInterval(session.statsInterval)
+    session.timing.reset()
     session.detach()
     session.abort.abort()
     const socket = session.socket
