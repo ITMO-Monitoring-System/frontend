@@ -124,9 +124,11 @@ type StreamOptions = {
   onError: (message: string) => void
   createSocket?: (url: string) => WebSocket
   connectTimeoutMs?: number
+  reconnectDelayMs?: number
 }
 
 type StreamSession = {
+  url: string | null
   socket: WebSocket | null
   abort: AbortController
   interval: ReturnType<typeof setInterval> | null
@@ -170,6 +172,15 @@ function describeClose(event: CloseEvent, serverError: string): string {
   return `Видеосоединение закрыто сервером (код ${event.code})${detail ? `: ${detail}` : ''}`
 }
 
+class SocketClosed extends Error {
+  readonly recoverable: boolean
+
+  constructor(event: CloseEvent, serverError: string) {
+    super(describeClose(event, serverError))
+    this.recoverable = event.code !== 1000 && event.code !== 1008
+  }
+}
+
 function serverErrorFromMessage(event: MessageEvent): string {
   if (typeof event.data !== 'string') return ''
   try {
@@ -189,6 +200,7 @@ export class CameraStream {
   private options: StreamOptions
   private session: StreamSession | null = null
   private pending: Promise<void> | null = null
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private state: CameraStreamState = 'idle'
   private fps = 5
 
@@ -208,10 +220,16 @@ export class CameraStream {
   }
 
   start(): Promise<void> {
+    this.clearReconnectTimer()
+    return this.connect()
+  }
+
+  private connect(recoverUrl?: string): Promise<void> {
     if (this.pending) return this.pending
     if (this.isRunning()) return Promise.resolve()
 
     const session: StreamSession = {
+      url: null,
       socket: null,
       abort: new AbortController(),
       interval: null,
@@ -228,7 +246,7 @@ export class CameraStream {
     }
     this.session = session
     this.setState('connecting')
-    const pending = Promise.resolve().then(() => this.open(session))
+    const pending = Promise.resolve().then(() => this.open(session, recoverUrl))
     this.pending = pending
     const clearPending = () => {
       if (this.pending === pending) this.pending = null
@@ -238,11 +256,17 @@ export class CameraStream {
   }
 
   stop(): void {
+    this.clearReconnectTimer()
     const session = this.session
     this.session = null
     this.pending = null
     if (session) this.release(session)
     this.setState('idle')
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = null
   }
 
   private setState(state: CameraStreamState): void {
@@ -255,16 +279,26 @@ export class CameraStream {
     if (this.session !== session || session.abort.signal.aborted) throw cancelled()
   }
 
-  private async open(session: StreamSession): Promise<void> {
+  private async open(session: StreamSession, recoverUrl?: string): Promise<void> {
     try {
       this.assertCurrent(session)
+      if (recoverUrl !== undefined && recoverUrl !== this.options.getUrl()) {
+        this.stop()
+        return
+      }
       await withAbort(Promise.resolve().then(() => {
         this.assertCurrent(session)
         return this.options.prepare()
       }), session.abort.signal)
       this.assertCurrent(session)
 
-      const socket = (this.options.createSocket ?? (url => new WebSocket(url)))(this.options.getUrl())
+      const url = this.options.getUrl()
+      if (recoverUrl !== undefined && recoverUrl !== url) {
+        this.stop()
+        return
+      }
+      session.url = url
+      const socket = (this.options.createSocket ?? (address => new WebSocket(address)))(url)
       session.socket = socket
       socket.binaryType = 'arraybuffer'
       const onMessage = (event: MessageEvent) => {
@@ -280,10 +314,11 @@ export class CameraStream {
         this.options.onMessage(event, markRendered)
       }
       const onClose = (event: CloseEvent) => {
-        if (this.isRunning()) this.fail(session, new Error(describeClose(event, session.serverError)))
+        const error = new SocketClosed(event, session.serverError)
+        if (this.isRunning()) this.fail(session, error, error.recoverable)
       }
       const onError = () => {
-        if (this.isRunning()) this.fail(session, new Error('Ошибка WebSocket видеопотока'))
+        if (this.isRunning()) this.fail(session, new Error('Ошибка WebSocket видеопотока'), true)
       }
       socket.addEventListener('message', onMessage)
       socket.addEventListener('close', onClose)
@@ -300,7 +335,9 @@ export class CameraStream {
       session.statsInterval = setInterval(() => this.sendStats(session), CAMERA_SENDER_STATS_INTERVAL_MS)
       this.schedule(session, true)
     } catch (error) {
-      if (this.session === session) this.fail(session, error)
+      if (this.session === session) {
+        this.fail(session, error, recoverUrl !== undefined && (!(error instanceof SocketClosed) || error.recoverable))
+      }
       throw error
     }
   }
@@ -320,7 +357,7 @@ export class CameraStream {
       }
       const onOpen = () => finish()
       const onError = () => finish(new Error('Не удалось открыть WebSocket видеопотока: ошибка соединения'))
-      const onClose = (event: CloseEvent) => finish(new Error(describeClose(event, session.serverError)))
+      const onClose = (event: CloseEvent) => finish(new SocketClosed(event, session.serverError))
       const onAbort = () => finish(cancelled())
       const timeout = setTimeout(() => finish(new Error(
         `Сервер не открыл видеосоединение за ${timeoutMs / 1000} секунд`,
@@ -382,10 +419,20 @@ export class CameraStream {
     catch { session.scheduler.stats_send_errors++ }
   }
 
-  private fail(session: StreamSession, error: unknown): void {
+  private fail(session: StreamSession, error: unknown, recover = false): void {
     if (this.session !== session) return
     this.session = null
     this.release(session)
+    const url = session.url
+    const delay = this.options.reconnectDelayMs
+    if (recover && url !== null && delay !== undefined) {
+      this.setState('connecting')
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null
+        void this.connect(url).catch(() => { /* The connection reports terminal errors. */ })
+      }, delay)
+      return
+    }
     this.setState('error')
     this.options.onError(error instanceof Error ? error.message : String(error))
   }

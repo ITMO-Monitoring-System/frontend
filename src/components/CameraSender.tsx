@@ -36,7 +36,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   getLectureId,
   getRunId,
   frameWsBase = DEFAULT_WS,
-  initialFps = 15,
+  initialFps = 5,
   onServerEvent,
   onLocalDetections,
   onStream,
@@ -168,6 +168,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   }
 
   const [controller] = useState(() => new CameraStream({
+    reconnectDelayMs: getRunId ? 1000 : undefined,
     prepare: () => callbacksRef.current.prepareCamera(),
     getUrl: () => {
       const lectureId = callbacksRef.current.getLectureId()

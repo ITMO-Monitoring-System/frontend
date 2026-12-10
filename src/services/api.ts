@@ -1,7 +1,7 @@
 import axios, { type AxiosProgressEvent } from 'axios';
 import type { TeacherReport } from '../utils/teacherReport';
 import { AuthTokenStorage } from './authToken';
-import type { Department, Face, Group, Lecture, Practice, Subject, User } from '../types';
+import type { Department, Detection, Face, Group, Lecture, Practice, Subject, User } from '../types';
 
 const API_BASE = (import.meta.env.VITE_API_BASE?.trim() || window.location.origin).replace(
   /\/$/,
@@ -430,6 +430,25 @@ export const getLectureGroups = (lectureId: number) =>
   api.get<{ groups: Array<{ group_code: string }>; lecture_id: number }>(
     `/api/visits/teacher/${encodeURIComponent(String(lectureId))}/groups`
   );
+
+export type RunObservation = {
+  lecture_id: number;
+  run_id: string;
+  observed_at: string;
+  user: NonNullable<Detection['user']>;
+  group: string | null;
+};
+
+export const getRunObservations = (lectureId: number, runId: string, signal?: AbortSignal) =>
+  api.get<{
+    lecture_id: number;
+    run_id: string;
+    state: 'running' | 'completed' | 'interrupted';
+    observations: RunObservation[];
+  }>(`/api/visits/teacher/lectures/${lectureId}/runs/${encodeURIComponent(runId)}/observations`, {
+    signal,
+    timeout: 5000,
+  });
 
 export const getLectureGroupStudents = (
   lectureId: number,

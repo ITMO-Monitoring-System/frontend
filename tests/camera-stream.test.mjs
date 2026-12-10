@@ -184,6 +184,43 @@ test('an unexpected disconnect stops capture and allows reconnecting', async t =
   assert.equal(stream.isRunning(), true)
 })
 
+for (const cancel of ['none', 'stop', 'new run']) {
+  test(`automatic camera reconnect in the same run with cancellation by ${cancel}`, async t => {
+    let url = 'wss://example.test/stream?lecture_id=4&run_id=first'
+    const addresses = []
+    const { stream, states, captures, messages } = setup(t, {
+      getUrl: () => url, reconnectDelayMs: 1000,
+      createSocket: address => { addresses.push([address, new FakeSocket()]); return addresses.at(-1)[1] },
+    })
+    const started = stream.start()
+    await flush()
+    const old = addresses[0][1]
+    old.open()
+    await started
+    await flush()
+    old.finishClose()
+    assert.equal(captures[0].signal.aborted, true)
+    if (cancel === 'stop') stream.stop()
+    if (cancel === 'new run') url = url.replace('first', 'second')
+    t.mock.timers.tick(1000)
+    await flush()
+    if (cancel !== 'none') {
+      assert.equal(addresses.length, 1)
+      assert.equal(stream.isRunning(), false)
+      return
+    }
+    assert.equal(addresses[1][0], addresses[0][0])
+    assert.equal(states.at(-1), 'connecting')
+    const replacement = addresses[1][1]
+    replacement.open()
+    await flush()
+    old.message('late')
+    replacement.message('fresh')
+    assert.equal(stream.isRunning(), true)
+    assert.deepEqual(messages, ['fresh'])
+  })
+}
+
 test('slow JPEG encoding cannot accumulate overlapping captures', async t => {
   let finishCapture
   let calls = 0

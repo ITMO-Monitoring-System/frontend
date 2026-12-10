@@ -15,7 +15,8 @@ import type { CameraStreamState } from '../services/cameraStream'
 import { addObservation, presenceLabel } from '../utils/lecturePresence'
 import type { ObservationHistory } from '../utils/lecturePresence'
 import { lectureDraftKey } from '../utils/lectureForm'
-import { deleteLecture, listLecturesByTeacher } from '../services/api'
+import { deleteLecture, getRunObservations, listLecturesByTeacher } from '../services/api'
+import type { RunObservation } from '../services/api'
 
 const trimTrailingSlash = (value: string) => value.replace(/\/$/, '')
 const toWsOrigin = (value: string) => {
@@ -53,7 +54,7 @@ const startLectureFrame = async (lectureId: number, body: any = { durable: true,
 }
 
 const endLectureFrame = async (lectureId: number, body: any = { if_unused: false, if_empty: false }) => {
-  return frameApi.post(`api/lectures/${encodeURIComponent(String(lectureId))}/end`, body)
+  return frameApi.post<{ archive_error?: string | null }>(`api/lectures/${encodeURIComponent(String(lectureId))}/end`, body)
 }
 
 function fmtMs(ms: number) {
@@ -81,10 +82,54 @@ type AttendanceObservation = Omit<AttendanceEntry, 'history'> & {
   lectureId: number
   runId: string | null
 }
+type LectureRun = { lectureId: number; runId: string | null }
+
+function toObservation(run: LectureRun, observedAt: number, detection: Detection): AttendanceObservation | null {
+  const student = detection.user
+  const isu = String(student?.isu ?? detection.id ?? '')
+  if (!isu || !Number.isFinite(observedAt)) return null
+  const fullName = [student?.last_name, student?.name].filter(Boolean).join(' ')
+  return {
+    ...run, observedAt, isu, name: fullName || detection.name, last_name: student?.last_name,
+    patronymic: student?.patronymic, group: detection.group ?? undefined,
+  }
+}
+
+function mergeAttendance(previous: Record<string, AttendanceEntry>, observations: AttendanceObservation[]) {
+  const entries = { ...previous }
+  for (const { isu, name, last_name, patronymic, group, observedAt } of observations) {
+    const entry = entries[isu]
+    entries[isu] = {
+      isu, name: name || entry?.name, last_name: last_name ?? entry?.last_name,
+      patronymic: patronymic ?? entry?.patronymic, group: group ?? entry?.group,
+      history: addObservation(entry?.history ?? { times: [], totalMs: 0 }, observedAt),
+    }
+  }
+  return entries
+}
+
+function savedObservation(run: LectureRun, item: RunObservation) {
+  if (item.lecture_id !== run.lectureId || item.run_id !== run.runId) return null
+  return toObservation(run, Date.parse(item.observed_at), { user: item.user, group: item.group ?? undefined })
+}
 
 type LocalOverlay = {
   faces: FaceTrack['bbox'][]
+  frameWh?: [number, number]
   markRendered?: () => void
+}
+
+function nestedOverlayDuplicate(a: FaceTrack['bbox'], b: FaceTrack['bbox']): boolean {
+  const [small, large] = a[2] * a[3] < b[2] * b[3] ? [a, b] : [b, a]
+  const [x, y, w, h] = small
+  const [outerX, outerY, outerW, outerH] = large
+  if (outerW * outerH < 1.6 * w * h) return false
+  // The protocol sends no landmarks. Require near containment and tight center alignment.
+  const insideWidth = Math.max(0, Math.min(x + w, outerX + outerW) - Math.max(x, outerX))
+  const insideHeight = Math.max(0, Math.min(y + h, outerY + outerH) - Math.max(y, outerY))
+  return insideWidth * insideHeight >= 0.97 * w * h &&
+    Math.abs(x + w / 2 - (outerX + outerW / 2)) <= 0.2 * w &&
+    Math.abs(y + h / 2 - (outerY + outerH / 2)) <= 0.2 * h
 }
 
 export default function LectureView() {
@@ -102,14 +147,20 @@ export default function LectureView() {
   // Локальные bbox-ы от face-tracking (нормализованные [x,y,w,h]) — все видимые лица, без user-инфы.
   // Boxes and their timing callback must be committed as one React snapshot.
   const [localOverlay, setLocalOverlay] = useState<LocalOverlay>({ faces: [] })
+  const [videoLayoutVersion, setVideoLayoutVersion] = useState(0)
+  const localFrameWh = useRef<[number, number] | undefined>(undefined)
   const drawnOverlayRef = useRef<LocalOverlay | null>(null)
   const localTracksRef = useRef(new Map<number, { bbox: FaceTrack['bbox']; lastSeen: number }>())
   const faceExpiryTimerRef = useRef<number | null>(null)
   const [attendance, setAttendance] = useState<Record<string, AttendanceEntry>>({})
-  const [status, setStatus] = useState<'idle'|'starting'|'running'|'stopping'|'error'|'stopped'>('idle')
+  const [status, setStatus] = useState<'idle'|'starting'|'running'|'stopping'|'finalizing'|'error'|'stopped'|'interrupted'>('idle')
+  const [stopError, setStopError] = useState('')
+  const [archiveWarning, setArchiveWarning] = useState('')
   const [activeLectureId, setActiveLectureId] = useState<number | null>(null)
   const currentLectureId = useRef<number | null>(null)
   const currentRunId = useRef<string | null>(null)
+  const lastStoppedRunRef = useRef<LectureRun | null>(null)
+  const stoppedRunsRef = useRef(new Map<string, LectureRun>())
   const lastFrameTimestamp = useRef<number | null>(null)
   const [lastFrameReceivedAt, setLastFrameReceivedAt] = useState<number | null>(null)
   const [now, setNow] = useState(Date.now)
@@ -136,6 +187,10 @@ export default function LectureView() {
 
   const subscriptionsRef = useRef<Set<number>>(new Set())
   const reconnectTimerRef = useRef<number | null>(null)
+  const subscriptionRef = useRef<{ id: string; run: LectureRun } | null>(null)
+  const subscriptionSequence = useRef(0)
+  const observationSync = useRef<AbortController | null>(null)
+  const observationTimer = useRef<number | null>(null)
 
   // rAF-throttle WS-сообщений посещаемости: при 10-50 событий/сек React делал бы
   // столько же re-render-ов таблицы. Аккумулируем в буферы, флашим раз в кадр (~16мс).
@@ -143,7 +198,16 @@ export default function LectureView() {
   const pendingUpsertsRef = useRef<AttendanceObservation[]>([])
   const rafIdRef = useRef<number | null>(null)
 
+  const cancelObservationSync = useCallback(() => {
+    observationSync.current?.abort()
+    observationSync.current = null
+    if (observationTimer.current !== null) window.clearTimeout(observationTimer.current)
+    observationTimer.current = null
+  }, [])
+
   const closeEventsWs = useCallback(() => {
+    cancelObservationSync()
+    subscriptionRef.current = null
     if (mountedRef.current) setEventsConnected(false)
     if (reconnectTimerRef.current !== null) {
       window.clearTimeout(reconnectTimerRef.current)
@@ -158,10 +222,11 @@ export default function LectureView() {
       socket.onerror = null
       try { socket.close(1000) } catch { /* Already closing. */ }
     }
-  }, [])
+  }, [cancelObservationSync])
 
   const clearLocalFaces = useCallback(() => {
     localTracksRef.current.clear()
+    localFrameWh.current = undefined
     if (faceExpiryTimerRef.current !== null) window.clearTimeout(faceExpiryTimerRef.current)
     faceExpiryTimerRef.current = null
     if (mountedRef.current) setLocalOverlay({ faces: [] })
@@ -175,7 +240,11 @@ export default function LectureView() {
       if (expiresAt <= now) localTracksRef.current.delete(id)
       else nextExpiry = Math.min(nextExpiry, expiresAt)
     }
-    setLocalOverlay({ faces: [...localTracksRef.current.values()].map(track => track.bbox), markRendered })
+    setLocalOverlay({
+      faces: [...localTracksRef.current.values()].map(track => track.bbox),
+      frameWh: localFrameWh.current,
+      markRendered,
+    })
     if (faceExpiryTimerRef.current !== null) window.clearTimeout(faceExpiryTimerRef.current)
     faceExpiryTimerRef.current = Number.isFinite(nextExpiry)
       ? window.setTimeout(refresh, Math.max(0, nextExpiry - now))
@@ -195,21 +264,49 @@ export default function LectureView() {
   useEffect(() => {
     const video = videoRef.current
     const canvas = canvasRef.current
+    if (!video || !canvas) return
+    const updateLayout = () => setVideoLayoutVersion(version => version + 1)
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(updateLayout)
+    observer?.observe(video)
+    observer?.observe(canvas)
+    video.addEventListener('loadedmetadata', updateLayout)
+    video.addEventListener('resize', updateLayout)
+    window.addEventListener('resize', updateLayout)
+    return () => {
+      observer?.disconnect()
+      video.removeEventListener('loadedmetadata', updateLayout)
+      video.removeEventListener('resize', updateLayout)
+      window.removeEventListener('resize', updateLayout)
+    }
+  }, [])
+
+  useEffect(() => {
+    const video = videoRef.current
+    const canvas = canvasRef.current
     if (!canvas) return
     if (!video || !hasFrame) {
       canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height)
       return
     }
-    const rect = video.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) return
+    const videoRect = video.getBoundingClientRect()
+    const canvasRect = canvas.getBoundingClientRect()
+    if (videoRect.width <= 0 || videoRect.height <= 0 || canvasRect.width <= 0 || canvasRect.height <= 0) return
+    const sourceWidth = video.videoWidth || localOverlay.frameWh?.[0] || videoRect.width
+    const sourceHeight = video.videoHeight || localOverlay.frameWh?.[1] || videoRect.height
+    const scale = Math.min(videoRect.width / sourceWidth, videoRect.height / sourceHeight)
+    const imageWidth = sourceWidth * scale
+    const imageHeight = sourceHeight * scale
+    const imageX = videoRect.left - canvasRect.left + (videoRect.width - imageWidth) / 2
+    const imageY = videoRect.top - canvasRect.top + (videoRect.height - imageHeight) / 2
     const dpr = window.devicePixelRatio || 1
-    canvas.style.width = rect.width + 'px'
-    canvas.style.height = rect.height + 'px'
-    canvas.width = Math.max(1, Math.round(rect.width * dpr))
-    canvas.height = Math.max(1, Math.round(rect.height * dpr))
-    const ctx = canvas.getContext('2d')!
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.clearRect(0, 0, rect.width, rect.height)
+    const bitmapWidth = Math.max(1, Math.round(canvasRect.width * dpr))
+    const bitmapHeight = Math.max(1, Math.round(canvasRect.height * dpr))
+    if (canvas.width !== bitmapWidth) canvas.width = bitmapWidth
+    if (canvas.height !== bitmapHeight) canvas.height = bitmapHeight
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.setTransform(bitmapWidth / canvasRect.width, 0, 0, bitmapHeight / canvasRect.height, 0, 0)
+    ctx.clearRect(0, 0, canvasRect.width, canvasRect.height)
     ctx.font = '14px sans-serif'
 
     // Локальные лица от face-tracking (тонкая зелёная рамка, без подписи).
@@ -217,7 +314,7 @@ export default function LectureView() {
     ctx.lineWidth = 1.5
     ctx.strokeStyle = '#00FF66'
     localOverlay.faces.forEach(([rx, ry, rw, rh]) => {
-      ctx.strokeRect(rx * rect.width, ry * rect.height, rw * rect.width, rh * rect.height)
+      ctx.strokeRect(imageX + rx * imageWidth, imageY + ry * imageHeight, rw * imageWidth, rh * imageHeight)
     })
 
     if (localOverlay.faces.length && drawnOverlayRef.current !== localOverlay) {
@@ -229,10 +326,10 @@ export default function LectureView() {
     detections.forEach(d => {
       if (!d.bbox) return
       const [rx, ry, rw, rh] = d.bbox
-      const x = rx * rect.width
-      const y = ry * rect.height
-      const w = rw * rect.width
-      const h = rh * rect.height
+      const x = imageX + rx * imageWidth
+      const y = imageY + ry * imageHeight
+      const w = rw * imageWidth
+      const h = rh * imageHeight
       ctx.lineWidth = 2
       ctx.strokeStyle = '#00FF66'
       ctx.strokeRect(x, y, w, h)
@@ -245,7 +342,7 @@ export default function LectureView() {
       ctx.fillStyle = 'white'
       ctx.fillText(label, x + 4, y - 4)
     })
-  }, [detections, localOverlay, hasFrame])
+  }, [detections, localOverlay, hasFrame, videoLayoutVersion])
 
   useEffect(() => {
     if (activeLectureId === null) return
@@ -352,6 +449,15 @@ export default function LectureView() {
     }
   }
 
+  const displayedRun = (): LectureRun | null => currentLectureId.current === null
+    ? lastStoppedRunRef.current
+    : { lectureId: currentLectureId.current, runId: currentRunId.current }
+
+  const runIsDisplayed = (run: LectureRun) => {
+    const displayed = displayedRun()
+    return mountedRef.current && displayed?.lectureId === run.lectureId && displayed.runId === run.runId
+  }
+
   const flushPending = () => {
     rafIdRef.current = null
     const detections = pendingDetectionsRef.current
@@ -360,29 +466,13 @@ export default function LectureView() {
       setDetections(detections)
     }
 
-    const observations = pendingUpsertsRef.current.filter(
-      observation => observation.lectureId === currentLectureId.current && observation.runId === currentRunId.current,
-    )
+    const observations = pendingUpsertsRef.current.filter(runIsDisplayed)
     pendingUpsertsRef.current = []
     if (observations.length === 0) return
     for (const observation of observations) {
       if (observation.name) usersByIdRef.current[observation.isu] = observation.name
     }
-    setAttendance(previous => {
-      const entries = { ...previous }
-      for (const { isu, name, last_name, patronymic, group, observedAt } of observations) {
-        const entry = entries[isu]
-        entries[isu] = {
-          isu,
-          name: name || entry?.name,
-          last_name: last_name ?? entry?.last_name,
-          patronymic: patronymic ?? entry?.patronymic,
-          group: group ?? entry?.group,
-          history: addObservation(entry?.history ?? { times: [], totalMs: 0 }, observedAt),
-        }
-      }
-      return entries
-    })
+    setAttendance(previous => mergeAttendance(previous, observations))
   }
 
   const scheduleFlush = () => {
@@ -390,16 +480,54 @@ export default function LectureView() {
   }
 
   const queueObservation = (lectureId: number, runId: string | null, observedAt: number, detection: Detection) => {
-    const student = detection.user
-    const isu = String(student?.isu ?? detection.id ?? '')
-    if (!isu) return
-    const fullName = [student?.last_name, student?.name].filter(Boolean).join(' ')
-    pendingUpsertsRef.current.push({
-      isu, name: fullName || detection.name, last_name: student?.last_name,
-      patronymic: student?.patronymic, group: detection.group ?? undefined,
-      lectureId, runId, observedAt,
-    })
+    const observation = toObservation({ lectureId, runId }, observedAt, detection)
+    if (!observation) return
+    pendingUpsertsRef.current.push(observation)
     scheduleFlush()
+  }
+
+  const readSaved = async (run: LectureRun, signal?: AbortSignal) => {
+    if (run.runId === null) return { observations: [], state: null }
+    const { data } = await getRunObservations(run.lectureId, run.runId, signal)
+    if (data.lecture_id !== run.lectureId || data.run_id !== run.runId) {
+      throw new Error('Сервер вернул данные другого запуска')
+    }
+    const observations = data.observations.flatMap(item => {
+      const observation = savedObservation(run, item)
+      return observation ? [observation] : []
+    })
+    return { observations, state: data.state }
+  }
+
+  const reconcileObservations = (run: LectureRun, waitForCompletion = false) => {
+    cancelObservationSync()
+    if (run.runId === null) return
+    const controller = new AbortController()
+    observationSync.current = controller
+    const refresh = async () => {
+      observationTimer.current = null
+      if (controller.signal.aborted || !runIsDisplayed(run)) return
+      try {
+        const { observations, state } = await readSaved(run, controller.signal)
+        if (controller.signal.aborted || !runIsDisplayed(run)) return
+        pendingUpsertsRef.current = pendingUpsertsRef.current.concat(observations)
+        scheduleFlush()
+        if (!waitForCompletion) return
+        if (state === 'completed' || state === 'interrupted') {
+          setStatus(previous => {
+            if (previous !== 'finalizing') return previous
+            return state === 'completed' ? 'stopped' : 'interrupted'
+          })
+          return
+        }
+      } catch {
+        // A subscription can be acknowledged before the backend registers its run.
+      }
+      if (!controller.signal.aborted && runIsDisplayed(run)) {
+        observationTimer.current = window.setTimeout(() => { void refresh() }, 2000)
+      }
+    }
+    void refresh()
   }
 
   const handleEventsRaw = async (raw: unknown, socket: WebSocket) => {
@@ -416,6 +544,13 @@ export default function LectureView() {
       const parsed = JSON.parse(text)
       if (!parsed) return
       if (parsed.lecture_id != null && Number(parsed.lecture_id) !== lectureId) return
+      if (parsed.type === 'subscribed') {
+        const subscription = subscriptionRef.current
+        if (subscription && parsed.request_id === subscription.id && runIsDisplayed(subscription.run)) {
+          reconcileObservations(subscription.run)
+        }
+        return
+      }
       if ((parsed.run_id ?? null) !== runId) return
       if (parsed.user) {
         const observedAt = Date.parse(parsed.observed_at)
@@ -455,7 +590,7 @@ export default function LectureView() {
   // Локальные bbox-ы лиц от face-tracking — рисуются canvas-overlay поверх <video>.
   const handleLocalDetections = useCallback((
     faces: [number, number, number, number][],
-    _frameWh: [number, number],
+    frameWh: [number, number],
     timestamp: number | null,
     tracks?: FaceTrack[],
     markRendered?: () => void,
@@ -467,10 +602,27 @@ export default function LectureView() {
     if (tracks === undefined) {
       // Older tracking servers have no stable IDs: preserve the faces-only protocol.
       clearLocalFaces()
-      setLocalOverlay({ faces, markRendered: faces.length ? markRendered : undefined })
+      setLocalOverlay({
+        faces, frameWh: frameWh[0] > 0 && frameWh[1] > 0 ? frameWh : undefined,
+        markRendered: faces.length ? markRendered : undefined,
+      })
       return
     }
+    if (frameWh[0] > 0 && frameWh[1] > 0) localFrameWh.current = frameWh
     const now = performance.now()
+    if (tracks.length) {
+      const currentIds = new Set(tracks.map(track => track.id))
+      const held = [...localTracksRef.current].filter(([id, track]) => !currentIds.has(id) && now - track.lastSeen < 350)
+      const pairs = held.map(([id, track]) => ({
+        id,
+        matches: tracks.filter(fresh => nestedOverlayDuplicate(track.bbox, fresh.bbox)),
+      }))
+      for (const { id, matches } of pairs) {
+        if (matches.length === 1 && pairs.filter(pair => pair.matches.includes(matches[0])).length === 1) {
+          localTracksRef.current.delete(id)
+        }
+      }
+    }
     for (const { id, bbox } of tracks) localTracksRef.current.set(id, { bbox, lastSeen: now })
     refreshLocalFaces(tracks.length ? markRendered : undefined)
   }, [clearLocalFaces, refreshLocalFaces])
@@ -502,6 +654,12 @@ export default function LectureView() {
     }
   }, [clearLocalFaces])
 
+  const subscribeOnSocket = (socket: WebSocket, lectureId: number) => {
+    const id = String(++subscriptionSequence.current)
+    subscriptionRef.current = { id, run: { lectureId, runId: currentRunId.current } }
+    socket.send(JSON.stringify({ action: 'subscribe', lecture_id: lectureId.toString(), request_id: id }))
+  }
+
   const connectEventsWs = () => {
     if (!mountedRef.current || subscriptionsRef.current.size === 0) return null
     if (eventsSocketRef.current && (eventsSocketRef.current.readyState === WebSocket.OPEN || eventsSocketRef.current.readyState === WebSocket.CONNECTING)) return eventsSocketRef.current
@@ -513,7 +671,7 @@ export default function LectureView() {
         if (eventsSocketRef.current !== socket) return
         setEventsConnected(true)
         subscriptionsRef.current.forEach(id => {
-          socket.send(JSON.stringify({ action: 'subscribe', lecture_id: id.toString() }))
+          subscribeOnSocket(socket, id)
         })
       }
       socket.onmessage = (ev: MessageEvent) => {
@@ -521,11 +679,13 @@ export default function LectureView() {
         void handleEventsRaw(ev.data, socket)
       }
       socket.onerror = () => {}
-      socket.onclose = (ev) => {
+      socket.onclose = () => {
         if (eventsSocketRef.current !== socket) return
         eventsSocketRef.current = null
+        subscriptionRef.current = null
+        cancelObservationSync()
         setEventsConnected(false)
-        if (ev.code !== 1000 && subscriptionsRef.current.size > 0 && mountedRef.current) {
+        if (subscriptionsRef.current.size > 0 && mountedRef.current) {
           if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current)
           reconnectTimerRef.current = window.setTimeout(() => {
             reconnectTimerRef.current = null
@@ -543,9 +703,7 @@ export default function LectureView() {
     subscriptionsRef.current.add(lectureId)
     const socket = connectEventsWs()
     if (!socket) return
-    if (socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ action: 'subscribe', lecture_id: lectureId.toString() }))
-    }
+    if (socket.readyState === WebSocket.OPEN) subscribeOnSocket(socket, lectureId)
   }
 
   const sendUnsubscribe = (lectureId: number) => {
@@ -570,6 +728,8 @@ export default function LectureView() {
     let startedLectureId: number | null = null
     try {
       setStatus('starting')
+      setStopError('')
+      setArchiveWarning('')
       const sender = cameraSenderRef.current
       if (!sender) throw new Error('Камера ещё не готова к запуску')
       const preferredCamera = cameraOverrideFor === lectureId
@@ -583,6 +743,7 @@ export default function LectureView() {
       const returnedNum = Number(returnedRaw)
       const finalId = Number.isFinite(returnedNum) ? returnedNum : lectureId
       startedLectureId = finalId
+      cancelObservationSync()
       currentLectureId.current = finalId
       currentRunId.current = res?.data?.run_id ?? null
       pendingUpsertsRef.current = []
@@ -644,6 +805,7 @@ export default function LectureView() {
   const stopSession = async () => {
     if (sessionActionRef.current) return
     sessionActionRef.current = 'stopping'
+    setStopError('')
     statusSync.current?.abort()
     const lid = currentLectureId.current
     setStatus('stopping')
@@ -662,22 +824,26 @@ export default function LectureView() {
       if (lid !== null) sendUnsubscribe(lid)
       closeEventsWs()
       if (lid !== null) {
-        await endLectureFrame(lid, { if_unused: false, if_empty: false, run_id: currentRunId.current })
+        const run = { lectureId: lid, runId: currentRunId.current }
+        const { data } = await endLectureFrame(lid, { if_unused: false, if_empty: false, run_id: run.runId })
+        if (data.archive_error) setArchiveWarning('Не удалось завершить архивацию лекции.')
         const lectureAttendance = sessionAttendanceRef.current[lid] ?? new Set<string>()
         for (const isu of presentIds) lectureAttendance.add(isu)
         sessionAttendanceRef.current[lid] = lectureAttendance
-        pendingUpsertsRef.current = []
-        pendingDetectionsRef.current = null
+        lastStoppedRunRef.current = run
+        if (run.runId !== null) stoppedRunsRef.current.set(run.runId, run)
         currentLectureId.current = null
         currentRunId.current = null
-        setAttendance({})
         setActiveLectureId(null)
+        setStatus(run.runId === null ? 'stopped' : 'finalizing')
+        reconcileObservations(run, true)
+      } else {
+        setStatus('stopped')
       }
       if (lid !== null) void synchronizeLectureStatus(lid, 'completed')
-      setStatus('stopped')
     } catch (err: unknown) {
       setStatus('error')
-      alert('Не удалось завершить лекцию: ' + lectureErrorMessage(err))
+      setStopError(String(lectureErrorMessage(err)))
     }
     finally {
       sessionActionRef.current = null
@@ -690,17 +856,58 @@ export default function LectureView() {
     }
   }
 
-  const exportCurrentSession = () => {
-    const arr = Object.values(attendance).map(({ isu, name, history }) => ({
-      id: isu, name: name ?? isu,
-      totalMs: history.times.length === 1 ? null : history.totalMs,
-      total: history.times.length === 1 ? 'Недостаточно наблюдений' : fmtMs(history.totalMs),
-    }))
-    exportAttendanceToXlsx(arr, 'lecture_session.csv')
+  const exportBlocked = status === 'stopping' || status === 'finalizing' || Boolean(stopError)
+  const pendingExportMessage = 'Сервер ещё завершает запуск. Повторите выгрузку после завершения.'
+
+  const exportCurrentSession = async () => {
+    if (exportBlocked) return
+    const run = displayedRun()
+    try {
+      const { observations: saved, state } = run ? await readSaved(run) : { observations: [], state: null }
+      if (run && !runIsDisplayed(run)) return
+      if (sessionActionRef.current === 'stopping') return
+      if (run?.runId && lastStoppedRunRef.current?.runId === run.runId && state === 'running') {
+        alert(pendingExportMessage)
+        return
+      }
+      const pending = pendingUpsertsRef.current.filter(runIsDisplayed)
+      const entries = mergeAttendance(attendance, [...pending, ...saved])
+      const arr = Object.values(entries).map(({ isu, name, history }) => ({
+        id: isu, name: name ?? isu,
+        totalMs: history.times.length === 1 ? null : history.totalMs,
+        total: history.times.length === 1 ? 'Недостаточно наблюдений' : fmtMs(history.totalMs),
+      }))
+      exportAttendanceToXlsx(arr, 'lecture_session.csv')
+    } catch (error) {
+      if (run && runIsDisplayed(run)) alert('Не удалось получить наблюдения для выгрузки: ' + lectureErrorMessage(error))
+    }
   }
 
-  const exportByLectures = () => {
-    exportSessionsToXlsx(sessionAttendanceRef.current, usersByIdRef.current, 'attendance_by_lecture.csv')
+  const exportByLectures = async () => {
+    if (exportBlocked) return
+    try {
+      const sessions = Object.fromEntries(Object.entries(sessionAttendanceRef.current)
+        .map(([id, students]) => [id, new Set(students)]))
+      const names = { ...usersByIdRef.current }
+      const stoppedRuns = [...stoppedRunsRef.current.values()]
+      for (const run of stoppedRuns) {
+        const { observations: saved, state } = await readSaved(run)
+        if (state === 'running') {
+          if (mountedRef.current) alert(pendingExportMessage)
+          return
+        }
+        const students = sessions[run.lectureId] ??= new Set<string>()
+        for (const observation of saved) {
+          students.add(observation.isu)
+          if (observation.name) names[observation.isu] = observation.name
+        }
+      }
+      if (mountedRef.current && sessionActionRef.current !== 'stopping' && stoppedRunsRef.current.size === stoppedRuns.length) {
+        exportSessionsToXlsx(sessions, names, 'attendance_by_lecture.csv')
+      }
+    } catch (error) {
+      if (mountedRef.current) alert('Не удалось получить наблюдения для выгрузки: ' + lectureErrorMessage(error))
+    }
   }
 
   const selected = lectures.find(l => l.id === selectedLectureId)
@@ -786,15 +993,18 @@ export default function LectureView() {
                     {selected?.status === 'running' ? 'Подключиться' : 'Начать лекцию'}
                   </button>
                 ) : (
-                  <button className="btn secondary" onClick={stopSession} disabled={status === 'starting' || status === 'stopping'}>Остановить лекцию</button>
+                  <button className="btn secondary" onClick={stopSession} disabled={status === 'starting' || status === 'stopping'}>
+                    {stopError ? 'Повторить остановку' : 'Остановить лекцию'}
+                  </button>
                 )}
-                {status === 'error' && activeLectureId !== null && (
+                {status === 'error' && activeLectureId !== null && !stopError && (
                   <button className="btn primary" onClick={retryVideo}>Подключить видео повторно</button>
                 )}
-                <button className="btn" onClick={exportCurrentSession}>Скачать .csv (сессия)</button>
-                <button className="btn" onClick={exportByLectures}>Скачать .csv (по лекциям)</button>
+                <button className="btn" onClick={exportCurrentSession} disabled={exportBlocked}>Скачать .csv (сессия)</button>
+                <button className="btn" onClick={exportByLectures} disabled={exportBlocked}>Скачать .csv (по лекциям)</button>
                 <button className="btn" onClick={() => setShowAnalyticsModal(true)}>Аналитика</button>
-                <div className="lecture-status">Статус: <strong>{status}</strong></div>
+                <div className="lecture-status">Статус: <strong>{status === 'finalizing' ? 'Завершается' : status === 'interrupted' ? 'Прервана' : status}</strong></div>
+                {(stopError || archiveWarning) && <p role="alert">{stopError || archiveWarning}</p>}
               </div>
             </div>
           </div>
