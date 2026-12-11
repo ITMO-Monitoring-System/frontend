@@ -129,7 +129,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     stats.encode_attempts++
     try {
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.85))
+      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 1))
       if (!blob) { stats.jpeg_empty++; return }
       stats.jpeg_encoded++
       stats.jpeg_bytes_total += blob.size
