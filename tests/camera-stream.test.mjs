@@ -395,19 +395,55 @@ test('JPEG budget reserves the last encoded size and allows one bounded oversize
 test('timing separates results from fresh overlay draws and bounds unanswered frames', async () => {
   const { CameraFrameTiming } = await import('../src/services/cameraStream.ts')
   const timing = new CameraFrameTiming()
-  timing.sent(1, performance.now())
+  const capturedAt = performance.now()
+  timing.sent(1, capturedAt)
   const draw = timing.result(1)
+  assert.equal(draw.sequence, 1)
+  assert.equal(draw.capturedAt, capturedAt)
   assert.equal(timing.report().result.samples, 1)
   assert.equal(timing.report().overlay.samples, 0) // Empty faces need not call draw.
-  draw(); draw()
+  draw.markRendered(); draw.markRendered()
+  draw.markDiscardedByAge()
   assert.equal(timing.report().overlay.samples, 1)
+  assert.equal(timing.report().discarded_by_age, 0)
   assert.equal(timing.result(1), undefined)
   for (let seq = 2; seq <= 302; seq++) timing.sent(seq, performance.now())
   assert.equal(timing.report().pending_results, 256)
   assert.equal(timing.report().frames_without_response, 301)
   const staleDraw = timing.result(302)
-  timing.reset(); staleDraw()
+  timing.reset(); staleDraw.markRendered()
   assert.equal(timing.report().overlay.samples, 1)
+})
+
+test('empty and age-discarded responses both contribute to response latency', async t => {
+  const received = []
+  const { stream, sockets } = setup(t, {
+    capture: async (_socket, _signal, stats, timing) => {
+      timing.sent(++stats.frames_sent, performance.now() - 700)
+    },
+    onMessage: (event, frame) => {
+      const { faces } = JSON.parse(event.data)
+      received.push(frame?.sequence)
+      if (faces.length) {
+        frame?.markDiscardedByAge()
+        frame?.markDiscardedByAge()
+        frame?.markRendered()
+      }
+    },
+  })
+  const started = stream.start(); await flush(); sockets[0].open(); await started; await flush()
+  sockets[0].message(JSON.stringify({ type: 'faces', input_sequence: 1, faces: [] }))
+  t.mock.timers.tick(200); await flush()
+  sockets[0].message(JSON.stringify({ type: 'faces', input_sequence: 2, faces: [[0, 0, 1, 1]] }))
+  sockets[0].message(JSON.stringify({ type: 'faces', input_sequence: 2, faces: [] }))
+  assert.deepEqual(received, [1, 2, undefined])
+  t.mock.timers.tick(9800); await flush()
+  const { latency } = JSON.parse(sockets[0].sent[0])
+  assert.equal(latency.responses_received, 2)
+  assert.equal(latency.result.samples, 2)
+  assert.ok(latency.result.p95_ms >= 700)
+  assert.equal(latency.discarded_by_age, 1)
+  assert.equal(latency.overlay.samples, 0)
 })
 
 test('a faces result is correlated per socket; reconnect discards pending latency and stale renders', async t => {
@@ -416,7 +452,7 @@ test('a faces result is correlated per socket; reconnect discards pending latenc
     capture: async (_socket, _signal, stats, timing) => {
       timing.sent(++stats.frames_sent, performance.now())
     },
-    onMessage: (_event, markRendered) => { draw = markRendered },
+    onMessage: (_event, frame) => { draw = frame?.markRendered },
   })
   let started = stream.start(); await flush(); sockets[0].open(); await started; await flush()
   sockets[0].message(JSON.stringify({ type: 'faces', input_sequence: 1, faces: [] }))

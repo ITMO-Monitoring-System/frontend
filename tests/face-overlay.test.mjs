@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
-import { canQueueJpeg, JPEG_QUEUE_BUDGET, JPEG_SINGLE_FRAME_LIMIT } from '../src/services/cameraStream.ts'
+import { CameraStream, canQueueJpeg, JPEG_QUEUE_BUDGET, JPEG_SINGLE_FRAME_LIMIT } from '../src/services/cameraStream.ts'
 import { addObservation, presenceLabel } from '../src/utils/lecturePresence.ts'
 
 // Execute the actual TSX components and their canvas effects with a deterministic
@@ -63,7 +63,8 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
     devicePixelRatio: host.dpr ?? 1, setTimeout, clearTimeout: id => timers.delete(id),
     setInterval: setTimeout, clearInterval: id => timers.delete(id),
     addEventListener() {}, removeEventListener() {},
-    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: id => timers.delete(id),
+    requestAnimationFrame: callback => setTimeout(callback, host.animationFrameMs ?? 0),
+    cancelAnimationFrame: id => timers.delete(id),
   }
   const modules = {
     react: hooks,
@@ -116,12 +117,13 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
     camera: () => nodes.find(node => node.type === 'CameraSender').props,
     find: predicate => nodes.find(predicate)?.props,
     flush, renderOnly, flushEffects,
+    advanceWithoutTimers(ms) { now += ms },
     tick(ms) {
       const until = now + ms
       while (true) {
         const due = [...timers].filter(([, timer]) => timer.at <= until).sort((a, b) => a[1].at - b[1].at)[0]
         if (!due) break
-        now = due[1].at; timers.delete(due[0]); due[1].callback(); flush()
+        now = Math.max(now, due[1].at); timers.delete(due[0]); due[1].callback(); flush()
       }
       now = until
     },
@@ -202,6 +204,13 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
   await settle()
   assert.equal(count(), 2)
 
+  view.camera().onStateChange('error')
+  view.flush()
+  await button('Подключить видео повторно').onClick()
+  await settle()
+  assert.equal(view.camera().getRunId(), 'first')
+  assert.equal(button('Подключить видео повторно'), undefined)
+
   await button('Остановить лекцию').onClick()
   await settle()
   assert.match(view.find(node => node.props.role === 'alert').children, /Временная ошибка RabbitMQ/)
@@ -250,7 +259,7 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
 })
 
 function overlay(t) {
-  const view = renderComponent('../src/components/LectureView.tsx')
+  const view = renderComponent('../src/components/LectureView.tsx', {}, {}, { animationFrameMs: 16 })
   t.after(() => view.unmount())
   view.camera().onStream({})
   view.flush()
@@ -263,6 +272,16 @@ function overlay(t) {
 
 const box = [0.1, 0.2, 0.1, 0.1]
 const pixels = bbox => bbox.map((value, i) => value * (i % 2 ? 1080 : 1920))
+const frame = (sequence, capturedAt, markRendered = () => {}, markDiscardedByAge = () => {}) =>
+  ({ sequence, capturedAt, markRendered, markDiscardedByAge })
+
+function receiveTracks(view, tracks, timing, cameraShift) {
+  view.camera().onLocalDetections(tracks.map(track => track.bbox), [1920, 1080], 1, tracks, timing, cameraShift)
+}
+
+function receive(view, track, timing, cameraShift) {
+  receiveTracks(view, track ? [track] : [], timing, cameraShift)
+}
 
 test('one missed frame holds the box; a new observation moves it immediately; silence expires at 350ms', t => {
   const view = overlay(t)
@@ -297,7 +316,7 @@ test('overlay accounts for letterboxing, pillarboxing, canvas offset and resize'
   view.camera().onStream({})
   let rendered = 0
   const bbox = [0, 0, .5, .5]
-  view.camera().onLocalDetections([bbox], [1920, 1080], 1, [{ id: 1, bbox }], () => rendered++)
+  receive(view, { id: 1, bbox }, frame(1, 0, () => rendered++))
   view.flush()
   assert.deepEqual(view.strokes, [[5, 63.75, 180, 101.25]])
   assert.equal(view.canvas.width, 720)
@@ -311,15 +330,105 @@ test('overlay accounts for letterboxing, pillarboxing, canvas offset and resize'
   assert.equal(disconnected, true)
 })
 
-test('each track has its own expiry and empty responses do not extend it', t => {
+test('one missed frame at 5 FPS holds the original box through a 140ms late update', t => {
   const view = overlay(t)
-  view.detect([{ id: 1, bbox: box }])
-  view.tick(100)
-  const second = [0.5, 0.2, 0.1, 0.1]
-  view.detect([{ id: 2, bbox: second }])
+  receive(view, { id: 1, bbox: box }, frame(1, 0))
+  view.flush()
+  view.tick(340)
+  receive(view, null, frame(2, 200))
+  view.flush()
   view.tick(200)
-  view.detect([])
-  view.tick(50)
+  assert.deepEqual(view.strokes, [pixels(box)])
+  const moved = [0.102, 0.2, 0.1, 0.1]
+  receive(view, { id: 1, bbox: moved }, frame(3, 400))
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(moved)])
+  view.tick(459)
+  assert.deepEqual(view.strokes, [pixels(moved)])
+  view.tick(1)
+  assert.deepEqual(view.strokes, [])
+})
+
+test('old, repeated and out-of-order responses cannot update or revive a box', t => {
+  const view = overlay(t)
+  let discarded = 0, rendered = 0
+  const currentlyVisible = { id: 1, bbox: box }
+  const differentBox = { id: 1, bbox: [0.4, 0.3, 0.1, 0.1] }
+  view.tick(600)
+  receive(view, currentlyVisible, frame(3, 400, () => rendered++))
+  view.flush()
+  receive(view, differentBox, frame(2, 200))
+  receive(view, differentBox, frame(3, 400))
+  receive(view, differentBox, frame(1, 0, () => rendered++, () => discarded++))
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(box)])
+  view.tick(400)
+  receive(view, differentBox, frame(3, 400, () => rendered++, () => discarded++))
+  view.flush()
+  assert.deepEqual(view.strokes, [])
+  assert.equal(rendered, 1)
+  assert.equal(discarded, 2)
+})
+
+test('a box that expires between commit and drawing records only an age discard', t => {
+  const view = overlay(t)
+  let rendered = 0, discarded = 0
+  view.tick(590)
+  receive(view, { id: 1, bbox: box }, frame(1, 0, () => rendered++, () => discarded++))
+  view.renderOnly()
+  view.advanceWithoutTimers(10)
+  view.flushEffects()
+  assert.deepEqual(view.strokes, [])
+  assert.equal(rendered, 0)
+  assert.equal(discarded, 1)
+  view.tick(0)
+  assert.equal(view.timerCount(), 0)
+})
+
+test('expiry also counts a fresh response whose React update never committed', t => {
+  const view = overlay(t)
+  let rendered = 0, discarded = 0
+  receive(view, { id: 1, bbox: box }, frame(1, 0, () => rendered++, () => discarded++))
+  view.tick(600)
+  view.flush()
+  assert.deepEqual(view.strokes, [])
+  assert.equal(rendered, 0)
+  assert.equal(discarded, 1)
+})
+
+test('reconnect and source replacement invalidate a committed draw and reset the sequence', t => {
+  for (const reset of [view => view.camera().onStateChange('connecting'), view => view.camera().onStream({})]) {
+    const view = overlay(t)
+    let rendered = 0
+    receive(view, { id: 1, bbox: box }, frame(20, 0, () => rendered++))
+    view.renderOnly()
+    reset(view)
+    view.flushEffects()
+    assert.deepEqual(view.strokes, [])
+    assert.equal(rendered, 0)
+    assert.equal(view.timerCount(), 0)
+    receive(view, { id: 1, bbox: box }, frame(1, 0, () => rendered++))
+    view.flush()
+    assert.deepEqual(view.strokes, [pixels(box)])
+    assert.equal(rendered, 1)
+  }
+})
+
+test('each modern track has its own capture deadline and empty responses do not extend it', t => {
+  const view = overlay(t)
+  receive(view, { id: 1, bbox: box }, frame(1, 0))
+  view.flush()
+  view.tick(300)
+  const second = [0.5, 0.2, 0.1, 0.1]
+  receive(view, { id: 2, bbox: second }, frame(2, 200))
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(box), pixels(second)])
+  view.tick(200)
+  receive(view, null, frame(3, 400))
+  view.flush()
+  view.tick(100)
+  assert.deepEqual(view.strokes, [pixels(second)])
+  view.tick(100)
   assert.deepEqual(view.strokes, [pixels(second)])
   view.tick(100)
   assert.deepEqual(view.strokes, [])
@@ -343,6 +452,238 @@ test('only an unambiguous held nested duplicate is removed when fresh boxes arri
   view.camera().onStateChange('connecting')
   view.detect([{ id: 1, bbox: outer }, { id: 2, bbox: inner }])
   assert.deepEqual(view.strokes, [pixels(outer), pixels(inner)])
+})
+
+test('a new ID replaces an unambiguous overlapping box of similar size', t => {
+  const view = overlay(t)
+  receive(view, { id: 1, bbox: box }, frame(1, 0))
+  view.flush()
+  view.tick(200)
+  const moved = [0.14, 0.2, 0.1, 0.1]
+  receive(view, { id: 2, bbox: moved }, frame(2, 200))
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(moved)])
+})
+
+test('similar held boxes survive when a fresh ID has two plausible predecessors', t => {
+  const view = overlay(t)
+  const previous = [box, [0.18, 0.2, 0.1, 0.1]]
+  view.camera().onLocalDetections(previous, [1920, 1080], 1,
+    previous.map((bbox, i) => ({ id: i + 1, bbox })), frame(1, 0))
+  view.flush()
+  view.tick(200)
+  const between = [0.14, 0.2, 0.1, 0.1]
+  receive(view, { id: 3, bbox: between }, frame(2, 200))
+  view.flush()
+  assert.deepEqual(view.strokes, [...previous, between].map(pixels))
+})
+
+test('a returning ID keeps its neighbor visible after its own hold expired', t => {
+  const view = overlay(t)
+  const neighbor = [0.14, 0.2, 0.1, 0.1]
+  view.tick(140)
+  view.camera().onLocalDetections([box, neighbor], [1920, 1080], 1,
+    [{ id: 1, bbox: box }, { id: 2, bbox: neighbor }], frame(1, 0))
+  view.flush()
+  view.tick(400)
+  receive(view, { id: 1, bbox: box }, frame(2, 400))
+  view.flush()
+  view.tick(200)
+  receive(view, { id: 2, bbox: neighbor }, frame(3, 600))
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(box), pixels(neighbor)])
+  view.tick(259)
+  assert.deepEqual(view.strokes, [pixels(box), pixels(neighbor)])
+  view.tick(1)
+  assert.deepEqual(view.strokes, [pixels(neighbor)])
+})
+
+test('a late response records its ID without drawing and its return keeps the neighbor visible', t => {
+  const view = overlay(t)
+  const neighbor = [0.14, 0.2, 0.1, 0.1]
+  let discarded = 0, rendered = 0
+  view.tick(810)
+  receive(view, { id: 2, bbox: neighbor }, frame(1, 200, () => rendered++, () => discarded++))
+  view.flush()
+  assert.deepEqual(view.strokes, [])
+  assert.equal(view.timerCount(), 0)
+  assert.equal(discarded, 1)
+  assert.equal(rendered, 0)
+
+  view.tick(10)
+  receive(view, { id: 1, bbox: box }, frame(2, 600))
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(box)])
+
+  view.tick(120)
+  receive(view, { id: 2, bbox: neighbor }, frame(3, 800))
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(box), pixels(neighbor)])
+  view.tick(259)
+  assert.deepEqual(view.strokes, [pixels(box), pixels(neighbor)])
+  view.tick(1)
+  assert.deepEqual(view.strokes, [pixels(neighbor)])
+  assert.equal(discarded, 1)
+  assert.equal(rendered, 0)
+})
+
+test('a brief preview loss keeps ID history when the same camera returns on the same socket', t => {
+  const view = overlay(t)
+  const source = {}
+  const neighbor = [0.14, 0.2, 0.1, 0.1]
+  view.camera().onStream(source)
+  receive(view, { id: 2, bbox: neighbor }, frame(1, 0))
+  view.flush()
+  view.tick(100)
+  view.camera().onStream(null)
+  view.flush()
+  assert.deepEqual(view.strokes, [])
+  view.camera().onStream(source)
+  view.tick(100)
+  receive(view, { id: 1, bbox: box }, frame(2, 200))
+  view.flush()
+  view.tick(200)
+  receive(view, { id: 2, bbox: neighbor }, frame(3, 400))
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(box), pixels(neighbor)])
+})
+
+test('a new socket may reuse low IDs and all IDs in a frame share the previous maximum', t => {
+  for (const reverse of [false, true]) {
+    const view = overlay(t)
+    receive(view, { id: 50, bbox: box }, frame(20, 0))
+    view.flush()
+    view.camera().onStateChange('connecting')
+    view.flush()
+    receive(view, { id: 1, bbox: box }, frame(1, 0))
+    view.flush()
+    view.tick(200)
+    const tracks = [{ id: 2, bbox: [0.14, 0.2, 0.1, 0.1] }, { id: 3, bbox: [0.6, 0.2, 0.1, 0.1] }]
+    if (reverse) tracks.reverse()
+    view.camera().onLocalDetections(tracks.map(track => track.bbox), [1920, 1080], 2, tracks, frame(2, 200))
+    view.flush()
+    assert.deepEqual(view.strokes, tracks.map(track => pixels(track.bbox)))
+  }
+})
+
+const pan = { fromInputSequence: 1, dx: 0.1, dy: 0.03 }
+const afterPan = ([x, y, w, h]) => [x + pan.dx, y + pan.dy, w, h]
+
+test('a camera turn replaces every held ID with its unique fresh match', t => {
+  const secondBox = [0.2, 0.2, 0.1, 0.1]
+  const before = [{ id: 1, bbox: box }, { id: 2, bbox: secondBox }]
+  const after = before.map(({ bbox }, index) => ({ id: index + 3, bbox: afterPan(bbox) }))
+  for (const shift of [undefined, pan]) {
+    const view = overlay(t)
+    receiveTracks(view, before, frame(1, 0))
+    view.flush()
+    view.tick(200)
+    receiveTracks(view, after, frame(2, 200), shift)
+    view.flush()
+    // At the old coordinates the first fresh box would replace the wrong held box.
+    const drawn = shift ? after : [before[0], ...after]
+    assert.deepEqual(view.strokes, drawn.map(({ bbox }) => pixels(bbox)))
+  }
+})
+
+test('a turn with ambiguous matches keeps the two neighbors at their measured coordinates', t => {
+  const view = overlay(t)
+  const neighbor = [0.18, 0.2, 0.1, 0.1]
+  const before = [{ id: 1, bbox: box }, { id: 2, bbox: neighbor }]
+  const after = [{ id: 3, bbox: afterPan([0.14, 0.2, 0.1, 0.1]) },
+    { id: 4, bbox: afterPan([0.2, 0.2, 0.1, 0.1]) }]
+  receiveTracks(view, before, frame(1, 0))
+  view.flush()
+  view.tick(200)
+  receiveTracks(view, after, frame(2, 200), pan)
+  view.flush()
+  assert.deepEqual(view.strokes, [...before, ...after].map(({ bbox }) => pixels(bbox)))
+  view.tick(400)
+  assert.deepEqual(view.strokes, after.map(({ bbox }) => pixels(bbox)))
+})
+
+test('a stationary camera holds one missed face when a different face still has a detection', t => {
+  const view = overlay(t)
+  const second = { id: 2, bbox: [0.5, 0.2, 0.1, 0.1] }
+  receiveTracks(view, [{ id: 1, bbox: box }, second], frame(1, 0))
+  view.flush()
+  view.tick(200)
+  receive(view, second, frame(2, 200))
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(box), pixels(second.bbox)])
+  view.tick(400)
+  assert.deepEqual(view.strokes, [pixels(second.bbox)])
+})
+
+test('an empty pan response neither moves a held face nor makes it eligible for the next shift', t => {
+  const view = overlay(t)
+  const moved = afterPan(box)
+  receive(view, { id: 1, bbox: box }, frame(1, 0))
+  view.flush()
+  view.tick(200)
+  receive(view, null, frame(2, 200), pan)
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(box)])
+  view.tick(200)
+  receive(view, { id: 2, bbox: moved }, frame(3, 400), { ...pan, fromInputSequence: 2 })
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(box), pixels(moved)])
+  view.tick(200)
+  assert.deepEqual(view.strokes, [pixels(moved)])
+})
+
+test('an expired or out-of-order camera shift cannot replace, move or refresh a held face', t => {
+  const view = overlay(t)
+  const moved = afterPan(box)
+  let discarded = 0
+  view.tick(800)
+  receive(view, { id: 1, bbox: box }, frame(4, 600))
+  view.flush()
+  view.tick(10)
+  receive(view, { id: 2, bbox: moved }, frame(2, 200, undefined, () => discarded++), pan)
+  receive(view, { id: 3, bbox: moved }, frame(3, 400), { ...pan, fromInputSequence: 2 })
+  view.flush()
+  assert.equal(discarded, 1)
+  assert.deepEqual(view.strokes, [pixels(box)])
+  view.tick(130)
+  receive(view, { id: 4, bbox: moved }, frame(5, 800))
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(box), pixels(moved)])
+  view.tick(260)
+  assert.deepEqual(view.strokes, [pixels(moved)])
+})
+
+test('camera reconnect and source replacement clear held faces before any new shift', t => {
+  for (const reset of [view => view.camera().onStateChange('connecting'), view => view.camera().onStream({})]) {
+    const view = overlay(t)
+    receive(view, { id: 50, bbox: box }, frame(1, 0))
+    view.flush()
+    view.tick(200)
+    reset(view)
+    view.flush()
+    assert.deepEqual(view.strokes, [])
+    receive(view, { id: 1, bbox: box }, frame(1, 200))
+    view.flush()
+    view.tick(200)
+    const moved = afterPan(box)
+    receive(view, { id: 2, bbox: moved }, frame(2, 400), pan)
+    view.flush()
+    assert.deepEqual(view.strokes, [pixels(moved)])
+  }
+})
+
+test('a new ID shifted by 35 pixels for a 50 pixel face leaves the held box until expiry', t => {
+  const view = overlay(t)
+  const bbox = [0.1, 0.2, 50 / 1920, 50 / 1080]
+  const moved = [bbox[0] + 35 / 1920, ...bbox.slice(1)]
+  receive(view, { id: 1, bbox }, frame(1, 0))
+  view.flush()
+  view.tick(200)
+  receive(view, { id: 2, bbox: moved }, frame(2, 200))
+  view.flush()
+  assert.deepEqual(view.strokes, [pixels(bbox), pixels(moved)])
+  view.tick(400)
+  assert.deepEqual(view.strokes, [pixels(moved)])
 })
 
 test('stop, reconnect, error, stream removal and unmount clear boxes and timers', t => {
@@ -379,10 +720,11 @@ test('faces-only servers remain supported without inventing track IDs', t => {
 
 test('CameraSender forwards validated tracks, empty tracks and legacy faces', t => {
   let controller
+  let source = null
   const received = [], appliedFps = []
   const camera = {
     videoRef: { current: null }, devices: [], activeDeviceId: '', cameraMode: null,
-    closeStream() {}, getCurrentStream: () => null,
+    closeStream() {}, getCurrentStream: () => source,
   }
   const view = renderComponent('../src/components/CameraSender.tsx', {
     '../hooks/useCamera': { __esModule: true, default: () => camera },
@@ -398,26 +740,341 @@ test('CameraSender forwards validated tracks, empty tracks and legacy faces', t 
   slider().onChange({ target: { value: '7' } })
   view.flush()
   assert.deepEqual(appliedFps, [5, 7])
-  const send = payload => controller.onMessage({ data: JSON.stringify({ type: 'faces', frame_wh: [1920, 1080], ts: 1, ...payload }) })
+  const send = (payload, timing) => controller.onMessage(
+    { data: JSON.stringify({ type: 'faces', frame_wh: [1920, 1080], ts: 1, ...payload }) }, timing,
+  )
   send({ faces: [box], tracks: [{ id: 1, bbox: box }, { id: 'bad', bbox: box }, { id: 2, bbox: [0, 0] }] })
   assert.deepEqual(received[0][3], [{ id: 1, bbox: box }])
   send({ faces: [], tracks: [] })
   assert.deepEqual(received[1][3], [])
   send({ faces: [box] })
   assert.equal(received[2][3], null) // JSON array representation of undefined.
+  send({ faces: [box], input_sequence: 4 })
+  assert.equal(received.length, 3)
+  send({ faces: [box], input_sequence: 4 }, frame(4, 100))
+  assert.deepEqual(received[3][4], { sequence: 4, capturedAt: 100 })
+  const shift = { from_input_sequence: 4, dx: -0.07, dy: 0.04 }
+  send({ faces: [box], input_sequence: 5, camera_shift: shift }, frame(5, 200))
+  assert.deepEqual(received.at(-1)[5], { fromInputSequence: 4, dx: -0.07, dy: 0.04 })
+  for (const invalid of [{ ...shift, from_input_sequence: 3 }, { ...shift, dx: 1 }, { ...shift, dy: '0.04' }]) {
+    send({ faces: [box], input_sequence: 5, camera_shift: invalid }, frame(5, 200))
+    assert.equal(received.at(-1)[5], null)
+  }
+  send({ faces: [box], camera_shift: shift })
+  assert.equal(received.at(-1)[5], null)
+  const beforeSourceChange = received.length
+  source = {}
+  send({ faces: [box], input_sequence: 5, camera_shift: shift }, frame(5, 200))
+  assert.equal(received.length, beforeSourceChange)
+  controller.onStateChange('sending')
+  send({ faces: [box], input_sequence: 1 }, frame(1, 400))
+  assert.equal(received.at(-1)[4].sequence, 1)
 })
+
+async function cameraConnection(t) {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
+  const sockets = [], encodes = [], states = [], received = [], stats = new Map()
+  let controller
+  class Socket extends EventTarget {
+    static OPEN = 1
+    readyState = 1
+    bufferedAmount = 0
+    sent = []
+    constructor(url) { super(); this.url = url; sockets.push(this) }
+    send(data) { this.sent.push(data) }
+    close() { this.readyState = 3 }
+    faces(input_sequence) {
+      this.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({ type: 'faces', faces: [box], input_sequence }),
+      }))
+    }
+  }
+  const makeSource = () => ({ active: true, getVideoTracks: () => [{ readyState: 'live',
+    getSettings: () => ({ width: 1920, height: 1080, resizeMode: 'none' }) }] })
+  const original = makeSource()
+  let source = original
+  let mode = { width: 1920, height: 1080 }
+  const camera = {
+    videoRef: { current: null }, devices: [], activeDeviceId: 'camera',
+    get cameraMode() { return mode },
+    getCurrentStream: () => source, openDevice: async () => source, closeStream() {},
+  }
+  const view = renderComponent('../src/components/CameraSender.tsx', {
+    '../hooks/useCamera': { __esModule: true, default: () => camera, FULL_HD_WIDTH: 1920, FULL_HD_HEIGHT: 1080 },
+    '../services/cameraStream': {
+      CameraStream: class extends CameraStream {
+        constructor(options) {
+          super({
+            ...options,
+            createSocket: url => new Socket(url),
+            capture: (socket, signal, captureStats, timing) => {
+              stats.set(socket, captureStats)
+              return options.capture(socket, signal, captureStats, timing)
+            },
+          })
+          controller = this
+        }
+      },
+      JPEG_QUEUE_BUDGET, JPEG_SINGLE_FRAME_LIMIT, canQueueJpeg,
+    },
+  }, {
+    getLectureId: () => 1, getRunId: () => 'current-run', active: true,
+    onLocalDetections: (_, __, ___, ____, frame) => received.push(frame.sequence),
+    onStateChange: state => states.push(state),
+  }, {
+    WebSocket: Socket,
+    video: { srcObject: source, videoWidth: 1920, videoHeight: 1080, readyState: 2 },
+    toBlob: callback => encodes.push(callback),
+  })
+  t.after(() => view.unmount())
+  const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); view.flush() }
+  const finishEncode = (arrayBuffer = async () => new ArrayBuffer(100)) =>
+    encodes.shift()({ size: 100, arrayBuffer })
+  const setSource = (stream, render = true) => {
+    source = camera.videoRef.current.srcObject = stream
+    mode = stream ? { width: 1920, height: 1080 } : null
+    if (render) {
+      view.renderOnly()
+      view.flushEffects()
+    }
+  }
+  const tick = async ms => { t.mock.timers.tick(ms); await settle() }
+  await settle()
+  return { controller, view, sockets, encodes, states, received, stats, original, makeSource,
+    setSource, finishEncode, settle, tick }
+}
+
+test('replacing a verified camera mid-encode resumes frames on a new socket in the same run', async t => {
+  const { sockets, encodes, states, received, original, makeSource, setSource, finishEncode,
+    settle, tick } = await cameraConnection(t)
+  finishEncode()
+  await settle()
+  assert.equal(sockets[0].sent.length, 1)
+  sockets[0].faces(1)
+  original.active = false
+  await tick(200)
+  assert.equal(encodes.length, 0)
+  assert.equal(sockets[0].readyState, 1)
+
+  original.active = true
+  await tick(200)
+  assert.equal(encodes.length, 1)
+
+  setSource(null)
+  finishEncode()
+  await settle()
+  await tick(200)
+  assert.equal(sockets[0].sent.length, 1)
+  assert.equal(sockets[0].readyState, 1)
+
+  setSource(makeSource())
+  await tick(200)
+  assert.equal(sockets.length, 2)
+  assert.equal(sockets[0].readyState, 3)
+  assert.equal(sockets[1].url, sockets[0].url)
+  sockets[0].faces(2)
+  finishEncode()
+  await settle()
+  assert.equal(sockets[1].sent.length, 1)
+  sockets[1].faces(1)
+  assert.deepEqual(received, [1, 1])
+  assert.deepEqual(states, ['connecting', 'sending', 'connecting', 'sending'])
+})
+
+test('missing camera times out 3 seconds after detection even during a stuck JPEG encode', async t => {
+  const { sockets, states, stats, encodes, setSource, tick, view } = await cameraConnection(t)
+  assert.equal(encodes.length, 1)
+  setSource(null)
+  await tick(200)
+  await tick(2999)
+  assert.equal(sockets[0].readyState, 1)
+  assert.ok(stats.get(sockets[0]).skipped_source_changed > 1)
+  await tick(1)
+  assert.equal(sockets[0].readyState, 3)
+  assert.equal(encodes.length, 1)
+  assert.deepEqual(states, ['connecting', 'sending', 'error'])
+  assert.ok(view.find(node => typeof node.props.children === 'string' &&
+    /Камера отключилась/.test(node.props.children)))
+})
+
+test('the loss deadline rechecks the recovered camera and keeps its socket', async t => {
+  const { controller, sockets, states, original, setSource, finishEncode, settle, tick } = await cameraConnection(t)
+  finishEncode()
+  await settle()
+  setSource(null)
+  await tick(200)
+  await tick(50)
+  controller.setFps(1) // The next capture tick after the deadline will be at 3250ms.
+  await tick(2949)
+  setSource(original, false)
+  await tick(1)
+  assert.deepEqual(states, ['connecting', 'sending'])
+  assert.equal(sockets[0].readyState, 1)
+  await tick(50)
+  finishEncode()
+  await settle()
+  assert.equal(sockets.length, 1)
+  assert.equal(sockets[0].sent.length, 2)
+})
+
+test('manual stop during source loss cancels its deadline', async t => {
+  const { controller, sockets, states, setSource, tick } = await cameraConnection(t)
+  setSource(null)
+  await tick(200)
+  controller.stop()
+  await tick(4000)
+  assert.deepEqual(states, ['connecting', 'sending', 'idle'])
+  assert.equal(sockets.length, 1)
+  assert.equal(sockets[0].readyState, 3)
+})
+
+for (const when of ['during loss', 'after replacement', 'with a live source']) {
+  test(`JPEG read rejection ${when} is classified by the capture's source`, async t => {
+    const { sockets, states, stats, received, makeSource, setSource, finishEncode, settle, tick } =
+      await cameraConnection(t)
+    let rejectRead
+    finishEncode(() => new Promise((_, reject) => { rejectRead = reject }))
+    await settle()
+    const old = sockets[0]
+    if (when === 'with a live source') {
+      rejectRead(new Error('JPEG read failed'))
+      await settle()
+      assert.equal(stats.get(old).encode_errors, 1)
+      assert.equal(old.readyState, 3)
+      assert.equal(states.at(-1), 'error')
+      return
+    }
+
+    setSource(null)
+    await tick(200)
+    if (when === 'during loss') {
+      rejectRead(new Error('Stale JPEG read'))
+      await settle()
+      assert.equal(old.readyState, 1)
+    }
+    // Let the scheduler notice the replacement independently of React's camera effect.
+    setSource(makeSource(), false)
+    await tick(200)
+    assert.equal(sockets.length, 2)
+    assert.equal(sockets[1].url, old.url)
+    old.faces(1)
+    if (when === 'after replacement') rejectRead(new Error('Aborted JPEG read'))
+    finishEncode()
+    await settle()
+    sockets[1].faces(1)
+    await tick(3000)
+    assert.equal(stats.get(old).encode_errors, 0)
+    if (when === 'after replacement') assert.equal(stats.get(old).skipped_aborted, 1)
+    else assert.ok(stats.get(old).skipped_source_changed >= 2)
+    assert.deepEqual(received, [1])
+    assert.deepEqual(states, ['connecting', 'sending', 'connecting', 'sending'])
+  })
+}
 
 test('only drawing fresh boxes records latency; holding and empty results do not', t => {
   const view = overlay(t)
   let draws = 0
-  view.camera().onLocalDetections([box], [1920, 1080], 1, [{ id: 1, bbox: box }], () => draws++)
+  receive(view, { id: 1, bbox: box }, frame(1, 0, () => draws++))
   view.flush()
   assert.equal(draws, 1)
   view.tick(100)
-  view.camera().onLocalDetections([], [1920, 1080], 2, [], () => draws++)
+  receive(view, null, frame(2, 100, () => draws++))
   view.flush()
-  view.tick(350)
+  view.tick(500)
   assert.equal(draws, 1)
+})
+
+function expectBox(view, bbox) {
+  const [stroke] = view.strokes
+  assert.equal(view.strokes.length, 1)
+  pixels(bbox).forEach((value, i) => assert.ok(Math.abs(stroke[i] - value) < 0.00001))
+}
+
+test('motion advances on canvas only, then stops at 200ms without extending expiry', t => {
+  const view = overlay(t)
+  let draws = 0
+  receive(view, { id: 1, bbox: box }, frame(1, 0, () => draws++))
+  view.flush()
+  view.tick(240)
+  receive(view, { id: 1, bbox: [0.12, 0.2, 0.1, 0.1] }, frame(2, 200, () => draws++))
+  view.flush()
+  expectBox(view, [0.124, 0.2, 0.1, 0.1])
+  view.tick(48)
+  expectBox(view, [0.1288, 0.2, 0.1, 0.1])
+  receive(view, null, frame(3, 280, () => draws++))
+  view.flush()
+  view.tick(112)
+  expectBox(view, [0.14, 0.2, 0.1, 0.1])
+  assert.equal(view.timerCount(), 1) // Expiry only.
+  assert.equal(draws, 2)
+  view.tick(400)
+  assert.deepEqual(view.strokes, [])
+})
+
+test('prediction respects the offset limit and the image edge', t => {
+  for (const [firstX, movedX, stopX] of [[0.10, 0.155, 0.19], [0.865, 0.895, 0.9]]) {
+    const view = overlay(t)
+    receive(view, { id: 1, bbox: [firstX, 0.2, 0.1, 0.1] }, frame(1, 0))
+    view.flush()
+    view.tick(200)
+    receive(view, { id: 1, bbox: [movedX, 0.2, 0.1, 0.1] }, frame(2, 200))
+    view.flush()
+    view.tick(208)
+    expectBox(view, [stopX, 0.2, 0.1, 0.1])
+    assert.equal(view.timerCount(), 1)
+  }
+})
+
+test('jitter, jumps, a scale change and a long capture gap do not start prediction', t => {
+  for (const [bbox, capturedAt] of [
+    [[0.102, 0.2, 0.1, 0.1], 200],
+    [[0.2, 0.2, 0.1, 0.1], 200],
+    [[0.09, 0.15, 0.2, 0.2], 200],
+    [[0.12, 0.2, 0.1, 0.1], 500],
+  ]) {
+    const view = overlay(t)
+    receive(view, { id: 1, bbox: box }, frame(1, 0))
+    view.flush()
+    view.tick(capturedAt + 40)
+    receive(view, { id: 1, bbox }, frame(2, capturedAt))
+    view.flush()
+    expectBox(view, bbox)
+    assert.equal(view.timerCount(), 1)
+  }
+})
+
+test('a 1.5x zoom in either direction uses the most recent measured box', t => {
+  const zoomed = [0.095, 0.175, 0.149, 0.149]
+  for (const [first, second] of [[box, zoomed], [zoomed, box]]) {
+    const view = overlay(t)
+    receive(view, { id: 1, bbox: first }, frame(1, 0))
+    view.flush()
+    view.tick(240)
+    receive(view, { id: 1, bbox: second }, frame(2, 200))
+    view.flush()
+    expectBox(view, second)
+    assert.equal(view.timerCount(), 1)
+  }
+})
+
+test('reset cancels the animation and a reused ID starts without inherited velocity', t => {
+  const view = overlay(t)
+  receive(view, { id: 1, bbox: box }, frame(1, 0))
+  view.flush()
+  view.tick(200)
+  receive(view, { id: 1, bbox: [0.12, 0.2, 0.1, 0.1] }, frame(2, 200))
+  view.flush()
+  assert.equal(view.timerCount(), 2)
+  view.camera().onStateChange('connecting')
+  view.flush()
+  assert.equal(view.timerCount(), 0)
+  assert.deepEqual(view.strokes, [])
+  view.tick(100)
+  const bbox = [0.14, 0.2, 0.1, 0.1]
+  receive(view, { id: 1, bbox }, frame(1, 280))
+  view.flush()
+  expectBox(view, bbox)
+  assert.equal(view.timerCount(), 1)
 })
 
 
@@ -446,6 +1103,7 @@ for (const scenario of ['before', 'after', 'large', 'too_large', 'aborted']) {
       onDraw: () => draws++, toBlob: callback => { complete = callback },
     })
     t.after(() => view.unmount())
+    controller.onStateChange('sending')
     const capture = controller.capture(socket, signal.signal, stats, { sent: (...args) => timings.push(args) })
     if (scenario !== 'before') {
       const size = scenario === 'too_large' ? 4_000_001 : 900_000
@@ -475,10 +1133,9 @@ for (const nextIsEmpty of [false, true]) {
     const view = overlay(t)
     const samples = []
     const moved = [0.4, 0.3, 0.1, 0.1]
-    view.camera().onLocalDetections([box], [1920, 1080], 1, [{ id: 1, bbox: box }], () => samples.push('first'))
+    receive(view, { id: 1, bbox: box }, frame(1, 0, () => samples.push('first')))
     view.renderOnly() // First observation committed; its canvas effect has not run yet.
-    view.camera().onLocalDetections(nextIsEmpty ? [] : [moved], [1920, 1080], 2,
-      nextIsEmpty ? [] : [{ id: 1, bbox: moved }], () => samples.push('second'))
+    receive(view, nextIsEmpty ? null : { id: 1, bbox: moved }, frame(2, 0, () => samples.push('second')))
     view.flushEffects()
     assert.deepEqual(view.strokes, [pixels(box)])
     assert.deepEqual(samples, ['first'])

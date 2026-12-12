@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback, useImperativeHandle, forwardRef } from 'react'
 import useCamera, { FULL_HD_HEIGHT, FULL_HD_WIDTH } from '../hooks/useCamera'
 import { CameraStream, canQueueJpeg, JPEG_QUEUE_BUDGET, JPEG_SINGLE_FRAME_LIMIT, isCameraStreamCancelled } from '../services/cameraStream'
-import type { CameraCaptureStats, CameraFrameTiming, CameraStreamState } from '../services/cameraStream'
+import type { CameraCaptureStats, CameraFrameResult, CameraFrameTiming, CameraStreamState } from '../services/cameraStream'
 
 export type CameraSenderHandle = {
   prepare: (preferredLabel?: string) => Promise<void>
@@ -11,6 +11,7 @@ export type CameraSenderHandle = {
 }
 
 export type FaceTrack = { id: number; bbox: [number, number, number, number] }
+export type CameraShift = { fromInputSequence: number; dx: number; dy: number }
 
 type Props = {
   getLectureId: () => number | null
@@ -18,7 +19,10 @@ type Props = {
   frameWsBase?: string
   initialFps?: number
   onServerEvent?: (event: Record<string, unknown>) => void
-  onLocalDetections?: (faces: [number, number, number, number][], frameWh: [number, number], timestamp: number | null, tracks?: FaceTrack[], markRendered?: () => void) => void
+  onLocalDetections?: (
+    faces: FaceTrack['bbox'][], frameWh: [number, number], timestamp: number | null,
+    tracks?: FaceTrack[], frame?: CameraFrameResult, cameraShift?: CameraShift,
+  ) => void
   onStream?: (stream: MediaStream | null) => void
   onStateChange?: (state: CameraStreamState) => void
   onDeviceSelect?: () => void
@@ -31,6 +35,14 @@ const DEFAULT_WS = (import.meta.env.VITE_WS_BASE?.trim() || (() => {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   return `${protocol}//${window.location.host}/tracking`
 })()).replace(/\/$/, '')
+
+function readCameraShift(value: unknown, frame?: CameraFrameResult): CameraShift | undefined {
+  if (!frame || frame.sequence <= 1 || !value || typeof value !== 'object') return
+  const { from_input_sequence, dx, dy } = value as Record<string, unknown>
+  if (from_input_sequence !== frame.sequence - 1 || typeof dx !== 'number' || typeof dy !== 'number') return
+  if (!(Math.abs(dx) < 1 && Math.abs(dy) < 1) || (dx === 0 && dy === 0)) return
+  return { fromInputSequence: from_input_sequence, dx, dy }
+}
 
 const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender({
   getLectureId,
@@ -52,6 +64,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     error: cameraError, getCurrentStream,
   } = useCamera()
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const socketSourceRef = useRef<MediaStream | null>(null)
   const measuredSessionsRef = useRef(new WeakSet<AbortSignal>())
   const mountedRef = useRef(false)
   const [connectionState, setConnectionState] = useState<CameraStreamState>('idle')
@@ -84,12 +97,13 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     if (signal.aborted) { stats.skipped_aborted++; return }
     if (!video) { stats.skipped_no_video++; return }
     const stream = getCurrentStream()
-    const track = stream?.getVideoTracks()[0]
-    const settings = track?.getSettings() as
-      (MediaTrackSettings & { resizeMode?: string }) | undefined
+    if (!stream?.active || stream !== socketSourceRef.current) { stats.skipped_source_changed++; return }
+    const track = stream.getVideoTracks()[0]
+    if (track?.readyState !== 'live') { stats.skipped_source_changed++; return }
+    const settings = track.getSettings() as MediaTrackSettings & { resizeMode?: string }
     if (
-      !stream?.active || track?.readyState !== 'live' || video.srcObject !== stream ||
-      settings?.width !== FULL_HD_WIDTH || settings.height !== FULL_HD_HEIGHT ||
+      video.srcObject !== stream ||
+      settings.width !== FULL_HD_WIDTH || settings.height !== FULL_HD_HEIGHT ||
       settings.resizeMode !== 'none' ||
       video.videoWidth !== FULL_HD_WIDTH || video.videoHeight !== FULL_HD_HEIGHT
     ) throw new Error('Поток камеры перестал выдавать Full HD 1920×1080 без масштабирования')
@@ -123,6 +137,14 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     if (canvas.height !== video.videoHeight) canvas.height = video.videoHeight
     const ctx = canvas.getContext('2d')
     if (!ctx) throw new Error('Не удалось подготовить изображение камеры')
+    const captureInterrupted = () => {
+      if (signal.aborted) { stats.skipped_aborted++; return true }
+      if (!stream.active || track.readyState !== 'live' || getCurrentStream() !== stream) {
+        stats.skipped_source_changed++
+        return true
+      }
+      return false
+    }
     let bytes: ArrayBuffer
     const capturedAt = performance.now()
     const encodeStarted = capturedAt
@@ -135,10 +157,11 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
       stats.jpeg_bytes_total += blob.size
       stats.jpeg_bytes_last = blob.size
       stats.jpeg_bytes_max = Math.max(stats.jpeg_bytes_max, blob.size)
-      if (signal.aborted) { stats.skipped_aborted++; return }
+      if (captureInterrupted()) return
       bytes = await blob.arrayBuffer()
       stats.encode_completed++
     } catch (error) {
+      if (captureInterrupted()) return
       stats.encode_errors++
       throw error
     } finally {
@@ -147,7 +170,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
       stats.encode_ms_max = Math.max(stats.encode_ms_max, elapsed)
     }
     // This socket belongs to this capture. Never send an old JPEG to a new lecture.
-    if (signal.aborted) { stats.skipped_aborted++; return }
+    if (captureInterrupted()) return
     stats.buffered_amount_max = Math.max(stats.buffered_amount_max, socket.bufferedAmount)
     if (socket.readyState !== WebSocket.OPEN) { stats.skipped_socket_after_encode++; return }
     if (!canQueueJpeg(socket.bufferedAmount, bytes.byteLength)) { stats.skipped_queue_after_encode++; return }
@@ -170,6 +193,11 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   const [controller] = useState(() => new CameraStream({
     reconnectDelayMs: getRunId ? 1000 : undefined,
     prepare: () => callbacksRef.current.prepareCamera(),
+    getSourceState: () => {
+      const stream = getCurrentStream()
+      if (!stream?.active || stream.getVideoTracks()[0]?.readyState !== 'live') return 'missing'
+      return stream === socketSourceRef.current ? 'current' : 'replacement'
+    },
     getUrl: () => {
       const lectureId = callbacksRef.current.getLectureId()
       if (!lectureId) throw new Error('Не выбрана лекция')
@@ -180,11 +208,13 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
       return `${base}/ws/stream?${params}`
     },
     capture: (socket, signal, stats, timing) => callbacksRef.current.captureFrame(socket, signal, stats, timing),
-    onMessage: (event, markRendered) => {
+    onMessage: (event, frame) => {
       if (typeof event.data !== 'string') return
       try {
         const parsed = JSON.parse(event.data)
         if (parsed?.type === 'faces' && Array.isArray(parsed.faces)) {
+          if (getCurrentStream() !== socketSourceRef.current) return
+          if ('input_sequence' in parsed && !frame) return
           const frameWh: [number, number] = Array.isArray(parsed.frame_wh) ? parsed.frame_wh : [0, 0]
           const tracks: FaceTrack[] | undefined = Array.isArray(parsed.tracks)
             ? parsed.tracks.filter((value: unknown): value is FaceTrack => {
@@ -196,7 +226,8 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
             })
             : undefined
           callbacksRef.current.onLocalDetections?.(
-            parsed.faces, frameWh, Number.isFinite(parsed.ts) ? parsed.ts : null, tracks, markRendered,
+            parsed.faces, frameWh, Number.isFinite(parsed.ts) ? parsed.ts : null, tracks, frame,
+            readCameraShift(parsed.camera_shift, frame),
           )
         } else if (parsed && typeof parsed === 'object') {
           callbacksRef.current.onServerEvent?.(parsed)
@@ -206,7 +237,8 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     onStateChange: state => {
       if (!mountedRef.current) return
       setConnectionState(state)
-      if (state === 'sending') callbacksRef.current.onStream?.(getCurrentStream())
+      socketSourceRef.current = state === 'sending' ? getCurrentStream() : null
+      if (state === 'sending') callbacksRef.current.onStream?.(socketSourceRef.current)
       callbacksRef.current.onStateChange?.(state)
     },
     onError: message => {
@@ -224,7 +256,8 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   }, [controller, closeStream])
 
   useEffect(() => {
-    callbacksRef.current.onStream?.(cameraMode ? getCurrentStream() : null)
+    const stream = cameraMode ? getCurrentStream() : null
+    callbacksRef.current.onStream?.(stream)
     return () => callbacksRef.current.onStream?.(null)
   }, [cameraMode, getCurrentStream])
 

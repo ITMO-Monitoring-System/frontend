@@ -10,8 +10,8 @@ import LectureForm from './LectureForm'
 import { waitForLectureStatus } from '../utils/lectureStatusSync'
 import TeacherAnalytics from './TeacherAnalytics'
 import CameraSender from './CameraSender'
-import type { CameraSenderHandle, FaceTrack } from './CameraSender'
-import type { CameraStreamState } from '../services/cameraStream'
+import type { CameraSenderHandle, CameraShift, FaceTrack } from './CameraSender'
+import type { CameraFrameResult, CameraStreamState } from '../services/cameraStream'
 import { addObservation, presenceLabel } from '../utils/lecturePresence'
 import type { ObservationHistory } from '../utils/lecturePresence'
 import { lectureDraftKey } from '../utils/lectureForm'
@@ -113,23 +113,74 @@ function savedObservation(run: LectureRun, item: RunObservation) {
   return toObservation(run, Date.parse(item.observed_at), { user: item.user, group: item.group ?? undefined })
 }
 
-type LocalOverlay = {
-  faces: FaceTrack['bbox'][]
-  frameWh?: [number, number]
-  markRendered?: () => void
+const LOCAL_FACE_TTL_MS = 600
+const LEGACY_FACE_TTL_MS = 350
+const MOTION_HORIZON_MS = 200
+const MAX_MOTION_GAP_MS = 450
+const MAX_MOTION_OFFSET = 0.35
+// Leave room for detection and rounding error when the camera changes zoom by 1.5×.
+const MOTION_SCALE_RESET_RATIO = 1.4
+
+type BoxMeasurement = { bbox: FaceTrack['bbox']; capturedAt: number }
+type LocalFace = {
+  bbox: FaceTrack['bbox']
+  expiresAt: number
+  capturedAt?: number
+  inputSequence?: number
+  previous?: BoxMeasurement
 }
 
-function nestedOverlayDuplicate(a: FaceTrack['bbox'], b: FaceTrack['bbox']): boolean {
+type LocalOverlay = {
+  generation: number
+  faces: LocalFace[]
+  frameWh?: [number, number]
+  frame?: CameraFrameResult
+}
+
+function motionAxis(position: number, size: number, velocity: number) {
+  const offset = velocity * MOTION_HORIZON_MS
+  const limit = MAX_MOTION_OFFSET * size
+  const end = Math.max(0, Math.min(1 - size, position + Math.max(-limit, Math.min(limit, offset))))
+  return { velocity, end }
+}
+
+function faceMotion({ bbox: [x, y, w, h], capturedAt, previous }: LocalFace) {
+  if (capturedAt === undefined || !previous) return
+  const elapsed = capturedAt - previous.capturedAt
+  if (elapsed <= 0 || elapsed > MAX_MOTION_GAP_MS) return
+  const [px, py, pw, ph] = previous.bbox
+  const minW = Math.min(w, pw), minH = Math.min(h, ph)
+  if (Math.max(w, pw) >= MOTION_SCALE_RESET_RATIO * minW ||
+      Math.max(h, ph) >= MOTION_SCALE_RESET_RATIO * minH) return
+  const dx = (x - px) + (w - pw) / 2
+  const dy = (y - py) + (h - ph) / 2
+  const distance = Math.hypot(dx / minW, dy / minH)
+  if (distance <= 0.06 || distance > 0.65) return
+  return { capturedAt, x: motionAxis(x, w, dx / elapsed), y: motionAxis(y, h, dy / elapsed) }
+}
+
+function projectAxis(position: number, elapsed: number, { velocity, end }: ReturnType<typeof motionAxis>) {
+  const projected = position + elapsed * velocity
+  return velocity > 0 ? Math.min(projected, end) : Math.max(projected, end)
+}
+
+function overlayDuplicate(a: FaceTrack['bbox'], b: FaceTrack['bbox']): 'nested' | 'overlap' | undefined {
   const [small, large] = a[2] * a[3] < b[2] * b[3] ? [a, b] : [b, a]
   const [x, y, w, h] = small
   const [outerX, outerY, outerW, outerH] = large
-  if (outerW * outerH < 1.6 * w * h) return false
-  // The protocol sends no landmarks. Require near containment and tight center alignment.
   const insideWidth = Math.max(0, Math.min(x + w, outerX + outerW) - Math.max(x, outerX))
   const insideHeight = Math.max(0, Math.min(y + h, outerY + outerH) - Math.max(y, outerY))
-  return insideWidth * insideHeight >= 0.97 * w * h &&
-    Math.abs(x + w / 2 - (outerX + outerW / 2)) <= 0.2 * w &&
-    Math.abs(y + h / 2 - (outerY + outerH / 2)) <= 0.2 * h
+  const overlap = insideWidth * insideHeight
+  const dx = (x - outerX) + (w - outerW) / 2
+  const dy = (y - outerY) + (h - outerH) / 2
+  const smallArea = w * h, largeArea = outerW * outerH
+  if (largeArea >= 1.6 * smallArea) {
+    // The protocol sends no landmarks. Require near containment and tight center alignment.
+    if (overlap >= 0.97 * smallArea && Math.abs(dx) <= 0.2 * w && Math.abs(dy) <= 0.2 * h) return 'nested'
+  } else if (overlap / (smallArea + largeArea - overlap) >= 0.30 &&
+             Math.hypot(dx / Math.min(w, outerW), dy / Math.min(h, outerH)) <= 0.65) {
+    return 'overlap'
+  }
 }
 
 export default function LectureView() {
@@ -146,12 +197,17 @@ export default function LectureView() {
   const [detections, setDetections] = useState<Detection[]>([])
   // Локальные bbox-ы от face-tracking (нормализованные [x,y,w,h]) — все видимые лица, без user-инфы.
   // Boxes and their timing callback must be committed as one React snapshot.
-  const [localOverlay, setLocalOverlay] = useState<LocalOverlay>({ faces: [] })
+  const [localOverlay, setLocalOverlay] = useState<LocalOverlay>({ generation: 0, faces: [] })
   const [videoLayoutVersion, setVideoLayoutVersion] = useState(0)
   const localFrameWh = useRef<[number, number] | undefined>(undefined)
-  const drawnOverlayRef = useRef<LocalOverlay | null>(null)
-  const localTracksRef = useRef(new Map<number, { bbox: FaceTrack['bbox']; lastSeen: number }>())
+  const measuredFrameRef = useRef<CameraFrameResult | undefined>(undefined)
+  const localTracksRef = useRef(new Map<number, LocalFace>())
+  const overlayGenerationRef = useRef(0)
+  const lastVideoSourceRef = useRef<MediaStream | null>(null)
+  const lastOverlaySequenceRef = useRef(0)
+  const highestSeenTrackIdRef = useRef(0)
   const faceExpiryTimerRef = useRef<number | null>(null)
+  const overlayRafRef = useRef<number | null>(null)
   const [attendance, setAttendance] = useState<Record<string, AttendanceEntry>>({})
   const [status, setStatus] = useState<'idle'|'starting'|'running'|'stopping'|'finalizing'|'error'|'stopped'|'interrupted'>('idle')
   const [stopError, setStopError] = useState('')
@@ -224,30 +280,44 @@ export default function LectureView() {
     }
   }, [cancelObservationSync])
 
-  const clearLocalFaces = useCallback(() => {
+  const clearLocalFaces = useCallback((resetTracking = true) => {
+    const generation = ++overlayGenerationRef.current
+    if (resetTracking) {
+      lastOverlaySequenceRef.current = 0
+      highestSeenTrackIdRef.current = 0
+    }
+    measuredFrameRef.current = undefined
     localTracksRef.current.clear()
     localFrameWh.current = undefined
     if (faceExpiryTimerRef.current !== null) window.clearTimeout(faceExpiryTimerRef.current)
     faceExpiryTimerRef.current = null
-    if (mountedRef.current) setLocalOverlay({ faces: [] })
+    if (overlayRafRef.current !== null) window.cancelAnimationFrame(overlayRafRef.current)
+    overlayRafRef.current = null
+    if (mountedRef.current) setLocalOverlay({ generation, faces: [] })
   }, [])
 
-  const refreshLocalFaces = useCallback(function refresh(markRendered?: () => void) {
+  const refreshLocalFaces = useCallback(function refresh(frame?: CameraFrameResult, untracked: LocalFace[] = []) {
     const now = performance.now()
-    let nextExpiry = Infinity
-    for (const [id, track] of localTracksRef.current) {
-      const expiresAt = track.lastSeen + 350
-      if (expiresAt <= now) localTracksRef.current.delete(id)
-      else nextExpiry = Math.min(nextExpiry, expiresAt)
+    const frameExpired = frame && now - frame.capturedAt >= LOCAL_FACE_TTL_MS
+    if (frameExpired && measuredFrameRef.current !== frame) {
+      measuredFrameRef.current = frame
+      frame.markDiscardedByAge()
     }
+    const freshFrame = frameExpired ? undefined : frame
+    for (const [id, track] of localTracksRef.current) {
+      if (track.expiresAt <= now) localTracksRef.current.delete(id)
+    }
+    const faces = [...localTracksRef.current.values(), ...untracked.filter(face => face.expiresAt > now)]
     setLocalOverlay({
-      faces: [...localTracksRef.current.values()].map(track => track.bbox),
+      generation: overlayGenerationRef.current,
+      faces,
       frameWh: localFrameWh.current,
-      markRendered,
+      frame: freshFrame,
     })
     if (faceExpiryTimerRef.current !== null) window.clearTimeout(faceExpiryTimerRef.current)
+    const nextExpiry = faces.reduce((earliest, face) => Math.min(earliest, face.expiresAt), Infinity)
     faceExpiryTimerRef.current = Number.isFinite(nextExpiry)
-      ? window.setTimeout(refresh, Math.max(0, nextExpiry - now))
+      ? window.setTimeout(() => refresh(freshFrame, untracked), Math.max(0, Math.ceil(nextExpiry - now)))
       : null
   }, [])
 
@@ -306,42 +376,65 @@ export default function LectureView() {
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     ctx.setTransform(bitmapWidth / canvasRect.width, 0, 0, bitmapHeight / canvasRect.height, 0, 0)
-    ctx.clearRect(0, 0, canvasRect.width, canvasRect.height)
-    ctx.font = '14px sans-serif'
+    const faces = localOverlay.faces.map(face => ({ ...face, motion: faceMotion(face) }))
+    const draw = () => {
+      overlayRafRef.current = null
+      ctx.clearRect(0, 0, canvasRect.width, canvasRect.height)
+      ctx.font = '14px sans-serif'
+      ctx.lineWidth = 1.5
+      ctx.strokeStyle = '#00FF66'
+      let moving = false
+      if (localOverlay.generation === overlayGenerationRef.current) {
+        const drawnAt = performance.now()
+        let drewFace = false
+        for (const { bbox: [rx, ry, rw, rh], expiresAt, motion } of faces) {
+          if (expiresAt <= drawnAt) continue
+          let x = rx, y = ry
+          if (motion) {
+            const elapsed = Math.max(0, Math.min(MOTION_HORIZON_MS, drawnAt - motion.capturedAt))
+            x = projectAxis(rx, elapsed, motion.x)
+            y = projectAxis(ry, elapsed, motion.y)
+            moving ||= elapsed < MOTION_HORIZON_MS && (x !== motion.x.end || y !== motion.y.end)
+          }
+          ctx.strokeRect(imageX + x * imageWidth, imageY + y * imageHeight, rw * imageWidth, rh * imageHeight)
+          drewFace = true
+        }
+        const { frame } = localOverlay
+        if (frame && measuredFrameRef.current !== frame) {
+          measuredFrameRef.current = frame
+          if (drawnAt - frame.capturedAt >= LOCAL_FACE_TTL_MS) frame.markDiscardedByAge()
+          else if (drewFace) frame.markRendered()
+        }
+      }
 
-    // Локальные лица от face-tracking (тонкая зелёная рамка, без подписи).
-    // Координаты приходят нормализованными относительно отправляемого кадра.
-    ctx.lineWidth = 1.5
-    ctx.strokeStyle = '#00FF66'
-    localOverlay.faces.forEach(([rx, ry, rw, rh]) => {
-      ctx.strokeRect(imageX + rx * imageWidth, imageY + ry * imageHeight, rw * imageWidth, rh * imageHeight)
-    })
-
-    if (localOverlay.faces.length && drawnOverlayRef.current !== localOverlay) {
-      drawnOverlayRef.current = localOverlay
-      localOverlay.markRendered?.()
+      // Backend detections поверх — толстая рамка с user-меткой.
+      detections.forEach(d => {
+        if (!d.bbox) return
+        const [rx, ry, rw, rh] = d.bbox
+        const x = imageX + rx * imageWidth
+        const y = imageY + ry * imageHeight
+        const w = rw * imageWidth
+        const h = rh * imageHeight
+        ctx.lineWidth = 2
+        ctx.strokeStyle = '#00FF66'
+        ctx.strokeRect(x, y, w, h)
+        const label = d.user?.isu ? `${d.user.isu}${d.user.name ? ` ${d.user.name}` : ''}` : d.name ? `${d.name}${d.score ? ` (${(d.score*100).toFixed(0)}%)` : ''}` : d.id ?? 'unknown'
+        const padding = 6
+        const metrics = ctx.measureText(label)
+        const lh = 18
+        ctx.fillStyle = 'rgba(0,0,0,0.6)'
+        ctx.fillRect(x, Math.max(0, y - lh), metrics.width + padding, lh)
+        ctx.fillStyle = 'white'
+        ctx.fillText(label, x + 4, y - 4)
+      })
+      if (moving) overlayRafRef.current = window.requestAnimationFrame(draw)
     }
 
-    // Backend detections поверх — толстая рамка с user-меткой.
-    detections.forEach(d => {
-      if (!d.bbox) return
-      const [rx, ry, rw, rh] = d.bbox
-      const x = imageX + rx * imageWidth
-      const y = imageY + ry * imageHeight
-      const w = rw * imageWidth
-      const h = rh * imageHeight
-      ctx.lineWidth = 2
-      ctx.strokeStyle = '#00FF66'
-      ctx.strokeRect(x, y, w, h)
-      const label = d.user?.isu ? `${d.user.isu}${d.user.name ? ` ${d.user.name}` : ''}` : d.name ? `${d.name}${d.score ? ` (${(d.score*100).toFixed(0)}%)` : ''}` : d.id ?? 'unknown'
-      const padding = 6
-      const metrics = ctx.measureText(label)
-      const lh = 18
-      ctx.fillStyle = 'rgba(0,0,0,0.6)'
-      ctx.fillRect(x, Math.max(0, y - lh), metrics.width + padding, lh)
-      ctx.fillStyle = 'white'
-      ctx.fillText(label, x + 4, y - 4)
-    })
+    draw()
+    return () => {
+      if (overlayRafRef.current !== null) window.cancelAnimationFrame(overlayRafRef.current)
+      overlayRafRef.current = null
+    }
   }, [detections, localOverlay, hasFrame, videoLayoutVersion])
 
   useEffect(() => {
@@ -575,11 +668,14 @@ export default function LectureView() {
 
   // MediaStream от CameraSender — кладём в локальный <video> для отображения.
   const handleStream = useCallback((stream: MediaStream | null) => {
-    if (!stream) {
-      clearLocalFaces()
+    const v = videoRef.current
+    const sourceChanged = stream !== null && stream !== lastVideoSourceRef.current
+    if (stream) lastVideoSourceRef.current = stream
+    if (!stream || sourceChanged) {
+      // The preview may vanish while the same WebSocket is waiting for its camera.
+      clearLocalFaces(sourceChanged)
       setDetections([])
     }
-    const v = videoRef.current
     if (!v) return
     if (v.srcObject !== stream) {
       v.srcObject = stream
@@ -589,43 +685,78 @@ export default function LectureView() {
 
   // Локальные bbox-ы лиц от face-tracking — рисуются canvas-overlay поверх <video>.
   const handleLocalDetections = useCallback((
-    faces: [number, number, number, number][],
+    faces: FaceTrack['bbox'][],
     frameWh: [number, number],
     timestamp: number | null,
     tracks?: FaceTrack[],
-    markRendered?: () => void,
+    frame?: CameraFrameResult,
+    cameraShift?: CameraShift,
   ) => {
+    const previousHighestId = highestSeenTrackIdRef.current
+    if (tracks) {
+      for (const { id } of tracks) {
+        highestSeenTrackIdRef.current = Math.max(highestSeenTrackIdRef.current, id)
+      }
+    }
+    const now = performance.now()
+    const expiresAt = frame ? frame.capturedAt + LOCAL_FACE_TTL_MS : now + LEGACY_FACE_TTL_MS
+    if (frame) {
+      if (expiresAt <= now) {
+        frame.markDiscardedByAge()
+        return
+      }
+      if (frame.sequence <= lastOverlaySequenceRef.current) return
+      lastOverlaySequenceRef.current = frame.sequence
+    }
     if (timestamp !== null && timestamp !== lastFrameTimestamp.current) {
       lastFrameTimestamp.current = timestamp
       setLastFrameReceivedAt(Date.now())
     }
     if (tracks === undefined) {
-      // Older tracking servers have no stable IDs: preserve the faces-only protocol.
-      clearLocalFaces()
-      setLocalOverlay({
-        faces, frameWh: frameWh[0] > 0 && frameWh[1] > 0 ? frameWh : undefined,
-        markRendered: faces.length ? markRendered : undefined,
-      })
+      localTracksRef.current.clear()
+      localFrameWh.current = frameWh[0] > 0 && frameWh[1] > 0 ? frameWh : undefined
+      refreshLocalFaces(faces.length ? frame : undefined,
+        faces.map(bbox => ({ bbox, expiresAt: frame ? expiresAt : Infinity })))
       return
     }
     if (frameWh[0] > 0 && frameWh[1] > 0) localFrameWh.current = frameWh
-    const now = performance.now()
+    if (frame && !tracks.length) return
     if (tracks.length) {
       const currentIds = new Set(tracks.map(track => track.id))
-      const held = [...localTracksRef.current].filter(([id, track]) => !currentIds.has(id) && now - track.lastSeen < 350)
-      const pairs = held.map(([id, track]) => ({
-        id,
-        matches: tracks.filter(fresh => nestedOverlayDuplicate(track.bbox, fresh.bbox)),
-      }))
-      for (const { id, matches } of pairs) {
-        if (matches.length === 1 && pairs.filter(pair => pair.matches.includes(matches[0])).length === 1) {
+      const held = [...localTracksRef.current].filter(([id, track]) => !currentIds.has(id) && track.expiresAt > now)
+      const pairs = held.map(([id, track]) => {
+        // A shift covers one pair of JPEGs. Use it only for a box measured in its origin frame.
+        const shift = track.inputSequence === cameraShift?.fromInputSequence ? cameraShift : undefined
+        const [x, y, w, h] = track.bbox
+        const bbox: FaceTrack['bbox'] = shift ? [x + shift.dx, y + shift.dy, w, h] : track.bbox
+        return {
+          id,
+          compensated: shift !== undefined,
+          matches: tracks.flatMap(fresh => {
+            const kind = overlayDuplicate(bbox, fresh.bbox)
+            return kind ? [{ id: fresh.id, kind }] : []
+          }),
+        }
+      })
+      for (const { id, compensated, matches } of pairs) {
+        if (matches.length !== 1) continue
+        const [match] = matches
+        // IDs increase within a WebSocket and remain known after their boxes expire.
+        if ((compensated || match.kind === 'overlap') && match.id <= previousHighestId) continue
+        if (!pairs.some(other => other.id !== id && other.matches.some(candidate => candidate.id === match.id))) {
           localTracksRef.current.delete(id)
         }
       }
     }
-    for (const { id, bbox } of tracks) localTracksRef.current.set(id, { bbox, lastSeen: now })
-    refreshLocalFaces(tracks.length ? markRendered : undefined)
-  }, [clearLocalFaces, refreshLocalFaces])
+    for (const { id, bbox } of tracks) {
+      const last = localTracksRef.current.get(id)
+      const previous = frame && last?.capturedAt !== undefined && last.expiresAt > now
+        ? { bbox: last.bbox, capturedAt: last.capturedAt }
+        : undefined
+      localTracksRef.current.set(id, { bbox, expiresAt, capturedAt: frame?.capturedAt, inputSequence: frame?.sequence, previous })
+    }
+    refreshLocalFaces(frame)
+  }, [refreshLocalFaces])
 
   // JSON events from face-tracking via CameraSender WebSocket
   const handleServerEvent = useCallback((event: Record<string, unknown>) => {
