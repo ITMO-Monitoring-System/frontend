@@ -21,7 +21,7 @@ type Props = {
   onServerEvent?: (event: Record<string, unknown>) => void
   onLocalDetections?: (
     faces: FaceTrack['bbox'][], frameWh: [number, number], timestamp: number | null,
-    tracks?: FaceTrack[], frame?: CameraFrameResult, cameraShift?: CameraShift,
+    tracks?: FaceTrack[], frame?: CameraFrameResult, cameraShift?: CameraShift, cameraProjection?: CameraShift,
   ) => void
   onStream?: (stream: MediaStream | null) => void
   onStateChange?: (state: CameraStreamState) => void
@@ -228,6 +228,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
           callbacksRef.current.onLocalDetections?.(
             parsed.faces, frameWh, Number.isFinite(parsed.ts) ? parsed.ts : null, tracks, frame,
             readCameraShift(parsed.camera_shift, frame),
+            readCameraShift(parsed.camera_projection, frame),
           )
         } else if (parsed && typeof parsed === 'object') {
           callbacksRef.current.onServerEvent?.(parsed)

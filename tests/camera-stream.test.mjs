@@ -446,6 +446,30 @@ test('empty and age-discarded responses both contribute to response latency', as
   assert.equal(latency.overlay.samples, 0)
 })
 
+test('motion metadata keeps the capture times of this socket even when replies arrive together', async t => {
+  const received = []
+  const start = performance.now() - 800
+  const { stream, sockets } = setup(t, {
+    capture: async (_socket, _signal, stats, timing) => {
+      timing.sent(++stats.frames_sent, start + stats.frames_sent * 200)
+    },
+    onMessage: (event, frame) => {
+      received.push([frame?.sequence, frame?.capturedAt, JSON.parse(event.data).camera_projection])
+    },
+  })
+  const started = stream.start(); await flush(); sockets[0].open(); await started; await flush()
+  t.mock.timers.tick(200); await flush()
+  const hint = { from_input_sequence: 1, dx: 40 / 1920, dy: 0 }
+  const reply = JSON.stringify({ type: 'faces', ts: 999, input_sequence: 2, faces: [], camera_projection: hint })
+  sockets[0].message(JSON.stringify({ type: 'faces', ts: 999, input_sequence: 1, faces: [] }))
+  sockets[0].message(reply)
+  stream.restartForSourceChange()
+  await flush(); sockets[1].open(); await flush()
+  sockets[0].message(reply)
+  sockets[1].message(reply) // The new camera has yet to send JPEG 2.
+  assert.deepEqual(received, [[1, start + 200, undefined], [2, start + 400, hint], [undefined, undefined, hint]])
+})
+
 test('a faces result is correlated per socket; reconnect discards pending latency and stale renders', async t => {
   let draw
   const { stream, sockets } = setup(t, {

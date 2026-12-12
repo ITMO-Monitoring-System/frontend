@@ -275,12 +275,13 @@ const pixels = bbox => bbox.map((value, i) => value * (i % 2 ? 1080 : 1920))
 const frame = (sequence, capturedAt, markRendered = () => {}, markDiscardedByAge = () => {}) =>
   ({ sequence, capturedAt, markRendered, markDiscardedByAge })
 
-function receiveTracks(view, tracks, timing, cameraShift) {
-  view.camera().onLocalDetections(tracks.map(track => track.bbox), [1920, 1080], 1, tracks, timing, cameraShift)
+function receiveTracks(view, tracks, timing, cameraShift, cameraProjection) {
+  view.camera().onLocalDetections(tracks.map(track => track.bbox), [1920, 1080], 1, tracks, timing,
+    cameraShift, cameraProjection)
 }
 
-function receive(view, track, timing, cameraShift) {
-  receiveTracks(view, track ? [track] : [], timing, cameraShift)
+function receive(view, track, timing, cameraShift, cameraProjection) {
+  receiveTracks(view, track ? [track] : [], timing, cameraShift, cameraProjection)
 }
 
 test('one missed frame holds the box; a new observation moves it immediately; silence expires at 350ms', t => {
@@ -756,12 +757,18 @@ test('CameraSender forwards validated tracks, empty tracks and legacy faces', t 
   const shift = { from_input_sequence: 4, dx: -0.07, dy: 0.04 }
   send({ faces: [box], input_sequence: 5, camera_shift: shift }, frame(5, 200))
   assert.deepEqual(received.at(-1)[5], { fromInputSequence: 4, dx: -0.07, dy: 0.04 })
-  for (const invalid of [{ ...shift, from_input_sequence: 3 }, { ...shift, dx: 1 }, { ...shift, dy: '0.04' }]) {
-    send({ faces: [box], input_sequence: 5, camera_shift: invalid }, frame(5, 200))
-    assert.equal(received.at(-1)[5], null)
-  }
-  send({ faces: [box], camera_shift: shift })
+  assert.equal(received.at(-1)[6], null)
+  send({ faces: [box], input_sequence: 5, camera_projection: shift }, frame(5, 200))
   assert.equal(received.at(-1)[5], null)
+  assert.deepEqual(received.at(-1)[6], { fromInputSequence: 4, dx: -0.07, dy: 0.04 })
+  for (const invalid of [{ ...shift, from_input_sequence: 3 }, { ...shift, dx: 1 }, { ...shift, dy: '0.04' }]) {
+    send({ faces: [box], input_sequence: 5, camera_shift: invalid, camera_projection: invalid }, frame(5, 200))
+    assert.equal(received.at(-1)[5], null)
+    assert.equal(received.at(-1)[6], null)
+  }
+  send({ faces: [box], camera_shift: shift, camera_projection: shift })
+  assert.equal(received.at(-1)[5], null)
+  assert.equal(received.at(-1)[6], null)
   const beforeSourceChange = received.length
   source = {}
   send({ faces: [box], input_sequence: 5, camera_shift: shift }, frame(5, 200))
@@ -989,6 +996,153 @@ function expectBox(view, bbox) {
   assert.equal(view.strokes.length, 1)
   pixels(bbox).forEach((value, i) => assert.ok(Math.abs(stroke[i] - value) < 0.00001))
 }
+
+const projection = (fromInputSequence, x = 40, y = 0) => ({ fromInputSequence, dx: x / 1920, dy: y / 1080 })
+
+test('a fresh pan projects the original box once, with browser capture times and no extra ID velocity', t => {
+  for (const sign of [-1, 1]) {
+    const view = overlay(t)
+    const measured = Object.freeze([0.12, 0.21, 0.1, 0.1])
+    let rendered = 0
+    receive(view, { id: 1, bbox: box }, frame(1, 0))
+    view.flush()
+    view.tick(350)
+    receive(view, { id: 1, bbox: measured }, frame(2, 200, () => rendered++), undefined,
+      projection(1, sign * 40, -sign * 40))
+    view.flush()
+    expectBox(view, [0.12 + sign * 30 / 1920, 0.21 - sign * 30 / 1080, 0.1, 0.1])
+    view.tick(64)
+    expectBox(view, [0.12 + sign * 40 / 1920, 0.21 - sign * 40 / 1080, 0.1, 0.1])
+    assert.equal(view.timerCount(), 1)
+    assert.equal(rendered, 1)
+    view.tick(386)
+    assert.deepEqual(view.strokes, [])
+    assert.equal(view.timerCount(), 0)
+  }
+})
+
+test('the pan horizon is one capture interval up to 200ms', t => {
+  for (const [interval, offset] of [[100, 40], [400, 20]]) {
+    const view = overlay(t)
+    receive(view, null, frame(1, 0))
+    view.tick(interval + 300)
+    receive(view, { id: 1, bbox: box }, frame(2, interval), undefined, projection(1))
+    view.flush()
+    expectBox(view, [box[0] + offset / 1920, ...box.slice(1)])
+    assert.equal(view.timerCount(), 1)
+  }
+})
+
+test('projection survives ID replacement and clamps to the image inside a letterboxed video', t => {
+  const view = renderComponent('../src/components/LectureView.tsx', {}, {}, {
+    animationFrameMs: 16,
+    video: { videoWidth: 1920, videoHeight: 1080,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 960, height: 640 }) },
+  })
+  t.after(() => view.unmount())
+  view.camera().onStream({})
+  const before = [{ id: 1, bbox: [0.74, 0.73, 0.25, 0.25] }, { id: 2, bbox: [0.25, 0.25, 0.25, 0.25] }]
+  receiveTracks(view, before, frame(1, 0))
+  view.flush()
+  view.tick(350)
+  receiveTracks(view, before.map(({ id, bbox }) => ({ id: id + 2, bbox })), frame(2, 200),
+    undefined, projection(1, 40, 40))
+  view.flush()
+  assert.deepEqual(view.strokes, [[720, 455, 240, 135], [255, 200, 240, 135]])
+})
+
+test('a held pan freezes at its last stroke, without a second offset, latency sample or TTL extension', t => {
+  const view = overlay(t)
+  const samples = []
+  receive(view, null, frame(1, 0))
+  view.tick(260)
+  receive(view, { id: 1, bbox: box }, frame(2, 200, () => samples.push(2)), undefined, projection(1))
+  view.flush()
+  const held = [0.1 + 12 / 1920, ...box.slice(1)]
+  expectBox(view, held)
+  view.tick(10)
+  receive(view, null, frame(3, 270, () => samples.push(3)), undefined, projection(2))
+  view.flush()
+  view.tick(200)
+  expectBox(view, held)
+  const neighbor = [0.6, 0.2, 0.1, 0.1]
+  receive(view, { id: 2, bbox: neighbor }, frame(4, 470, () => samples.push(4)), undefined, projection(3))
+  view.flush()
+  view.tick(329)
+  assert.deepEqual(view.strokes.map(stroke => Math.round(stroke[0])), [204, 1192])
+  view.tick(1)
+  expectBox(view, [0.6 + 40 / 1920, ...neighbor.slice(1)])
+  assert.deepEqual(samples, [2, 4])
+})
+
+test('projection does not change which measured boxes are replaced by a new ID', t => {
+  for (const enabled of [false, true]) {
+    const view = overlay(t)
+    receive(view, null, frame(1, 0))
+    view.tick(400)
+    receive(view, { id: 1, bbox: box }, frame(2, 200), undefined, enabled ? pan : undefined)
+    view.flush()
+    expectBox(view, enabled ? afterPan(box) : box)
+    receive(view, { id: 2, bbox: box }, frame(3, 400))
+    view.flush()
+    expectBox(view, box)
+    view.tick(600)
+    assert.deepEqual(view.strokes, [])
+  }
+})
+
+test('turn reversal, stop, zoom, invalid shift, capture gap or resolution change fall back to C', t => {
+  for (const [sequence, time, hint, bbox = box, size = [1920, 1080]] of [
+    [3, 400, projection(2, -40)],
+    [3, 400, undefined],
+    [3, 400, projection(2), [0.1, 0.2, 0.15, 0.15]],
+    [3, 400, projection(2, 360)],
+    [3, 400, projection(1)],
+    [4, 400, projection(3)],
+    [3, 700, projection(2)],
+    [3, 400, projection(2), box, [960, 540]],
+  ]) {
+    const view = overlay(t)
+    receive(view, null, frame(1, 0))
+    view.tick(350)
+    receive(view, { id: 1, bbox: box }, frame(2, 200), undefined, projection(1))
+    view.flush()
+    view.tick(time + 150 - 350)
+    view.camera().onLocalDetections([bbox], size, 1, [{ id: 1, bbox }], frame(sequence, time), undefined, hint)
+    view.flush()
+    expectBox(view, bbox)
+    assert.equal(view.timerCount(), 1)
+  }
+})
+
+test('a stale response, reconnect or source change cannot provide the next projection origin', t => {
+  for (const reset of [null, view => view.camera().onStateChange('connecting'), view => view.camera().onStream({})]) {
+    const view = overlay(t)
+    let discarded = 0
+    receive(view, null, frame(1, 0))
+    view.tick(350)
+    receive(view, { id: 1, bbox: box }, frame(2, 200), undefined, projection(1))
+    view.flush()
+    assert.equal(view.timerCount(), 2)
+    if (reset) {
+      reset(view)
+      view.flush()
+      assert.equal(view.timerCount(), 0)
+      view.tick(200)
+    } else {
+      view.tick(660)
+      receive(view, { id: 1, bbox: box }, frame(3, 400, undefined, () => discarded++), undefined, projection(2))
+      view.flush()
+      assert.equal(discarded, 1)
+      assert.deepEqual(view.strokes, [])
+    }
+    receive(view, { id: 1, bbox: box }, reset ? frame(3, 400) : frame(4, 800),
+      undefined, projection(reset ? 2 : 3))
+    view.flush()
+    expectBox(view, box)
+    assert.equal(view.timerCount(), 1)
+  }
+})
 
 test('motion advances on canvas only, then stops at 200ms without extending expiry', t => {
   const view = overlay(t)

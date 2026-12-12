@@ -122,12 +122,20 @@ const MAX_MOTION_OFFSET = 0.35
 const MOTION_SCALE_RESET_RATIO = 1.4
 
 type BoxMeasurement = { bbox: FaceTrack['bbox']; capturedAt: number }
+type Projection = CameraShift & { capturedAt: number; intervalMs: number }
+type ProjectionSource = {
+  sequence: number
+  capturedAt: number
+  frameWh: [number, number]
+  projection?: Projection
+}
 type LocalFace = {
   bbox: FaceTrack['bbox']
   expiresAt: number
   capturedAt?: number
   inputSequence?: number
   previous?: BoxMeasurement
+  projection?: Projection
 }
 
 type LocalOverlay = {
@@ -135,6 +143,27 @@ type LocalOverlay = {
   faces: LocalFace[]
   frameWh?: [number, number]
   frame?: CameraFrameResult
+}
+
+function freshProjection(
+  previous: ProjectionSource | undefined, frame: CameraFrameResult | undefined,
+  [width, height]: [number, number], shift?: CameraShift,
+): Projection | undefined {
+  if (!previous || !frame || !shift || previous.sequence !== shift.fromInputSequence ||
+      frame.sequence !== previous.sequence + 1 || width <= 0 || height <= 0 ||
+      previous.frameWh[0] !== width || previous.frameWh[1] !== height) return
+  const intervalMs = frame.capturedAt - previous.capturedAt
+  if (!(intervalMs > 0 && intervalMs <= MAX_MOTION_GAP_MS)) return
+  const distance = Math.hypot(shift.dx, shift.dy)
+  if (!(distance >= 0.004 && distance <= 0.12)) return
+  const last = previous.projection
+  if (last && last.dx * shift.dx + last.dy * shift.dy <= 0) return
+  return { ...shift, capturedAt: frame.capturedAt, intervalMs }
+}
+
+function scaleChanged([, , w, h]: FaceTrack['bbox'], [, , pw, ph]: FaceTrack['bbox']) {
+  return Math.max(w, pw) >= MOTION_SCALE_RESET_RATIO * Math.min(w, pw) ||
+    Math.max(h, ph) >= MOTION_SCALE_RESET_RATIO * Math.min(h, ph)
 }
 
 function motionAxis(position: number, size: number, velocity: number) {
@@ -150,8 +179,6 @@ function faceMotion({ bbox: [x, y, w, h], capturedAt, previous }: LocalFace) {
   if (elapsed <= 0 || elapsed > MAX_MOTION_GAP_MS) return
   const [px, py, pw, ph] = previous.bbox
   const minW = Math.min(w, pw), minH = Math.min(h, ph)
-  if (Math.max(w, pw) >= MOTION_SCALE_RESET_RATIO * minW ||
-      Math.max(h, ph) >= MOTION_SCALE_RESET_RATIO * minH) return
   const dx = (x - px) + (w - pw) / 2
   const dy = (y - py) + (h - ph) / 2
   const distance = Math.hypot(dx / minW, dy / minH)
@@ -205,6 +232,8 @@ export default function LectureView() {
   const overlayGenerationRef = useRef(0)
   const lastVideoSourceRef = useRef<MediaStream | null>(null)
   const lastOverlaySequenceRef = useRef(0)
+  const projectionSourceRef = useRef<ProjectionSource | undefined>(undefined)
+  const drawnProgressRef = useRef(new WeakMap<Projection, number>())
   const highestSeenTrackIdRef = useRef(0)
   const faceExpiryTimerRef = useRef<number | null>(null)
   const overlayRafRef = useRef<number | null>(null)
@@ -287,6 +316,7 @@ export default function LectureView() {
       highestSeenTrackIdRef.current = 0
     }
     measuredFrameRef.current = undefined
+    projectionSourceRef.current = undefined
     localTracksRef.current.clear()
     localFrameWh.current = undefined
     if (faceExpiryTimerRef.current !== null) window.clearTimeout(faceExpiryTimerRef.current)
@@ -387,10 +417,23 @@ export default function LectureView() {
       if (localOverlay.generation === overlayGenerationRef.current) {
         const drawnAt = performance.now()
         let drewFace = false
-        for (const { bbox: [rx, ry, rw, rh], expiresAt, motion } of faces) {
+        for (const { bbox: [rx, ry, rw, rh], expiresAt, motion, projection, inputSequence } of faces) {
           if (expiresAt <= drawnAt) continue
           let x = rx, y = ry
-          if (motion) {
+          if (projection) {
+            // A held face keeps its last displayed offset, even after an empty reply.
+            // Never feed that display position back into ID matching or velocity.
+            let progress = drawnProgressRef.current.get(projection) ?? 0
+            if (inputSequence === lastOverlaySequenceRef.current) {
+              const horizon = Math.min(projection.intervalMs, MOTION_HORIZON_MS)
+              const elapsed = Math.max(0, Math.min(horizon, drawnAt - projection.capturedAt))
+              progress = elapsed / projection.intervalMs
+              drawnProgressRef.current.set(projection, progress)
+              moving ||= elapsed < horizon
+            }
+            x = Math.max(0, Math.min(1 - rw, rx + projection.dx * progress))
+            y = Math.max(0, Math.min(1 - rh, ry + projection.dy * progress))
+          } else if (motion) {
             const elapsed = Math.max(0, Math.min(MOTION_HORIZON_MS, drawnAt - motion.capturedAt))
             x = projectAxis(rx, elapsed, motion.x)
             y = projectAxis(ry, elapsed, motion.y)
@@ -691,6 +734,7 @@ export default function LectureView() {
     tracks?: FaceTrack[],
     frame?: CameraFrameResult,
     cameraShift?: CameraShift,
+    cameraProjection?: CameraShift,
   ) => {
     const previousHighestId = highestSeenTrackIdRef.current
     if (tracks) {
@@ -712,6 +756,10 @@ export default function LectureView() {
       lastFrameTimestamp.current = timestamp
       setLastFrameReceivedAt(Date.now())
     }
+    const projection = freshProjection(projectionSourceRef.current, frame, frameWh, cameraProjection)
+    projectionSourceRef.current = frame && tracks
+      ? { sequence: frame.sequence, capturedAt: frame.capturedAt, frameWh, projection }
+      : undefined
     if (tracks === undefined) {
       localTracksRef.current.clear()
       localFrameWh.current = frameWh[0] > 0 && frameWh[1] > 0 ? frameWh : undefined
@@ -753,7 +801,12 @@ export default function LectureView() {
       const previous = frame && last?.capturedAt !== undefined && last.expiresAt > now
         ? { bbox: last.bbox, capturedAt: last.capturedAt }
         : undefined
-      localTracksRef.current.set(id, { bbox, expiresAt, capturedAt: frame?.capturedAt, inputSequence: frame?.sequence, previous })
+      const zoomed = previous && scaleChanged(bbox, previous.bbox)
+      localTracksRef.current.set(id, {
+        bbox, expiresAt, capturedAt: frame?.capturedAt, inputSequence: frame?.sequence,
+        projection: zoomed ? undefined : projection,
+        previous: zoomed || projection ? undefined : previous,
+      })
     }
     refreshLocalFaces(frame)
   }, [refreshLocalFaces])
