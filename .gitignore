@@ -23,3 +23,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local design preview
+/src/preview/
+/teacher-preview.html

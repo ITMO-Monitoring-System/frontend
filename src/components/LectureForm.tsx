@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import axios from 'axios'
+import './teacher-catalog.css'
 import {
   createLecture, listDepartments, listGroupsByDepartment, listSubjects, updateLecture,
 } from '../services/api'
@@ -28,6 +29,8 @@ type Props = {
 
 type Options = { departments: Department[]; subjects: Subject[] }
 type GroupOptions = Partial<Record<number, Group[] | 'error'>>
+type InvalidField = 'subject' | 'date' | 'duration' | 'groups'
+type FormError = { message: string; field?: InvalidField }
 
 export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: Props) {
   const draftKey = lectureDraftKey(teacherIsu, lecture?.id)
@@ -56,7 +59,7 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
   const [streamQuery, setStreamQuery] = useState('')
   const [cameraLabels, setCameraLabels] = useState<string[]>([])
   const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
+  const [error, setError] = useState<FormError>()
   const dialog = useRef<HTMLDialogElement>(null)
   const groupsByDepartment = Object.fromEntries(
     Object.entries(groupOptions).filter((entry): entry is [string, Group[]] => Array.isArray(entry[1]))
@@ -65,15 +68,40 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
   const selectedGroupIds = new Set(selected.groupIds)
   const dirty = JSON.stringify(form) !== JSON.stringify(initial)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = dialog.current
+    const opener = document.activeElement
+    const catalog = opener?.closest('.lecture-catalog')
     element?.showModal()
     mounted.current = true
     return () => {
       mounted.current = false
       element?.close()
+      // Wait until React has removed any card that no longer matches the filters.
+      queueMicrotask(() => {
+        if (document.activeElement !== document.body) return
+        if (opener instanceof HTMLElement && opener.isConnected && !opener.matches(':disabled')) {
+          opener.focus({ preventScroll: true })
+        } else {
+          catalog?.querySelector<HTMLInputElement>('input[type="search"]')?.focus()
+        }
+      })
     }
   }, [])
+
+  useLayoutEffect(() => {
+    if (error) {
+      const target = error.field ? '[aria-invalid="true"]' : '#lecture-form-error'
+      dialog.current?.querySelector<HTMLElement>(target)?.focus({ preventScroll: true })
+    }
+    // On narrow screens the draft action takes a second row after the first edit.
+    const active = document.activeElement
+    if (active && dialog.current?.contains(active)) active.scrollIntoView({ block: 'nearest' })
+  }, [error, dirty])
+
+  const validationProps = (field: InvalidField) => error?.field === field
+    ? { 'aria-invalid': true, 'aria-describedby': 'lecture-form-error' }
+    : {}
 
   useEffect(() => {
     let cancelled = false
@@ -145,7 +173,7 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
 
   const change = (values: LectureFormValues) => {
     setForm(values)
-    setError('')
+    setError(undefined)
     try {
       const storage = window.localStorage
       if (JSON.stringify(values) === JSON.stringify(initial)) forgetDraft(storage)
@@ -177,31 +205,31 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
     event.preventDefault()
     if (saving || pendingDraft || !options) return
     if (!options.subjects.some(subject => String(subject.id) === form.subject)) {
-      setError('Выберите доступный предмет.')
+      setError({ field: 'subject', message: 'Выберите доступный предмет.' })
       return
     }
     let date: string
     try {
       date = lecture && form.date === initial.date ? lecture.date : localDateTimeToISO(form.date)
     } catch {
-      setError('Укажите корректные дату и время начала.')
+      setError({ field: 'date', message: 'Укажите корректные дату и время начала.' })
       return
     }
     const duration = Number(form.duration)
     if (!/^\d+$/.test(form.duration) || duration < 1 || duration > 1440) {
-      setError('Укажите длительность от 1 до 1440 минут.')
+      setError({ field: 'duration', message: 'Укажите длительность от 1 до 1440 минут.' })
       return
     }
     if (!selected.complete) {
-      setError('Дождитесь загрузки выбранных групп или повторите загрузку.')
+      setError({ field: 'groups', message: 'Дождитесь загрузки выбранных групп или повторите загрузку.' })
       return
     }
     if (!selected.groupIds.length) {
-      setError('Выберите хотя бы одну группу или целый поток.')
+      setError({ field: 'groups', message: 'Выберите хотя бы одну группу или целый поток.' })
       return
     }
     setSaving(true)
-    setError('')
+    setError(undefined)
     try {
       const payload = {
         date,
@@ -218,7 +246,7 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
       const message = axios.isAxiosError<{ error?: string }>(err) && (err.response?.status ?? 500) < 500
         ? err.response?.data?.error
         : undefined
-      setError(message || 'Не удалось сохранить лекцию. Повторите попытку.')
+      setError({ message: message || 'Не удалось сохранить лекцию. Повторите попытку.' })
     } finally {
       if (mounted.current) setSaving(false)
     }
@@ -243,146 +271,182 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
       }}
     >
       <header className="modal-header">
-        <h3 id="lecture-form-title">{lecture ? 'Редактировать лекцию' : 'Создать лекцию'}</h3>
+        <div>
+          <span className="catalog-eyebrow">{lecture ? 'Параметры занятия' : 'Новое занятие'}</span>
+          <h3 id="lecture-form-title">{lecture ? 'Редактировать лекцию' : 'Создать лекцию'}</h3>
+        </div>
         <button className="modal-close" type="button" aria-label="Закрыть" disabled={saving} onClick={close}>×</button>
       </header>
-      <form className="modal-body" onSubmit={submit} noValidate>
-        {optionError ? (
-          <p role="alert">
-            Не удалось загрузить предметы и потоки.{' '}
-            <button className="selection-retry" type="button" onClick={() => {
-              setOptionError(false)
-              setOptionAttempt(previous => previous + 1)
-            }}>Повторить</button>
-          </p>
-        ) : !options && <p role="status">Загрузка предметов и потоков…</p>}
-        {pendingDraft && (
-          <div>
+      <form onSubmit={submit} noValidate>
+        <div className="modal-body">
+          {optionError ? (
             <p role="alert">
-              {pendingDraft.base
-                ? 'Лекция изменилась после сохранения черновика. Можно перенести свои правки и проверить их перед сохранением.'
-                : 'У черновика нет исходной версии лекции. Если восстановите его, проверьте все поля перед сохранением.'}
+              Не удалось загрузить предметы и потоки.{' '}
+              <button className="selection-retry" type="button" onClick={() => {
+                setOptionError(false)
+                setOptionAttempt(previous => previous + 1)
+              }}>Повторить</button>
             </p>
-            <button type="button" className="btn" onClick={() => resolveDraft(applyLectureDraft(pendingDraft, initial))}>
-              {pendingDraft.base ? 'Перенести правки из черновика' : 'Восстановить старый черновик'}
-            </button>{' '}
-            <button type="button" className="btn" onClick={() => resolveDraft(initial)}>
-              Удалить черновик
-            </button>
-          </div>
-        )}
-        <fieldset className="lecture-form-fields" disabled={saving || pendingDraft !== null}>
-          <label className="form-group lecture-form-wide">
-            Предмет
-            <select className="form-input" required value={form.subject} disabled={!options} onChange={e => change({ ...form, subject: e.target.value })}>
-              <option value="">Выберите предмет</option>
-              {options?.subjects.map(subject => <option key={subject.id} value={subject.id}>{subject.name}</option>)}
-            </select>
-          </label>
-          <label className="form-group">
-            Дата и время начала
-            <input className="form-input" type="datetime-local" required value={form.date} onChange={e => change({ ...form, date: e.target.value })} />
-          </label>
-          <label className="form-group">
-            Длительность, мин
-            <input className="form-input" type="number" min={1} max={1440} required value={form.duration} onChange={e => change({ ...form, duration: e.target.value })} />
-          </label>
-          <label className="form-group">
-            Аудитория (необязательно)
-            <input className="form-input" maxLength={120} value={form.room} placeholder="Корпус и номер" onChange={e => change({ ...form, room: e.target.value })} />
-          </label>
-          <label className="form-group">
-            Камера (необязательно)
-            <input className="form-input" maxLength={120} list="lecture-camera-options" value={form.camera} placeholder="Название камеры" onChange={e => change({ ...form, camera: e.target.value })} />
-            <datalist id="lecture-camera-options">
-              {cameraLabels.map(label => <option key={label} value={label} />)}
-            </datalist>
-          </label>
-          <section className="lecture-form-wide" aria-labelledby="lecture-groups-title">
-            <h4 id="lecture-groups-title">Потоки и группы</h4>
-            <p>Откройте направление, чтобы выбрать весь поток или отдельные группы.</p>
-            {!!options?.departments.length && (
-              <label className="form-group">
-                Поиск потока
-                <input className="form-input" type="search" value={streamQuery} placeholder="Код или название направления" onChange={e => setStreamQuery(e.target.value)} />
-              </label>
-            )}
-            {visibleDepartments?.length === 0 && <p>{search ? 'Потоки не найдены.' : 'Доступных направлений нет.'}</p>}
-            {unavailableDepartments.map(id => (
-              <p key={id} role="alert">
-                Одно из выбранных направлений больше недоступно.{' '}
-                <button className="selection-retry" type="button" onClick={() => pickGroups(id, [])}>Убрать из выбора</button>
+          ) : !options && <p role="status">Загрузка предметов и потоков…</p>}
+          {pendingDraft && (
+            <div className="lecture-draft-review">
+              <p role="alert">
+                {pendingDraft.base
+                  ? 'Лекция изменилась после сохранения черновика. Можно перенести свои правки и проверить их перед сохранением.'
+                  : 'У черновика нет исходной версии лекции. Если восстановите его, проверьте все поля перед сохранением.'}
               </p>
-            ))}
-            <div className="lecture-form-departments">
-              {visibleDepartments?.map(department => {
-                const id = department.id
-                const groups = groupOptions[id]
-                const active = form.departmentIds.includes(id)
-                return (
-                  <details
-                    className="lecture-form-department"
-                    key={id}
-                    open={expandedIds.includes(id)}
-                    onToggle={event => {
-                      const open = event.currentTarget.open
-                      setExpandedIds(previous => previous.includes(id) === open
-                        ? previous
-                        : open ? [...previous, id] : previous.filter(value => value !== id))
-                    }}
-                  >
-                    <summary>{department.code} · {department.name}{active && ' · выбрано'}</summary>
-                    {groups === 'error' ? (
-                      <button className="selection-retry" type="button" onClick={() => {
-                        setGroupOptions(previous => ({ ...previous, [id]: undefined }))
-                      }}>Не удалось загрузить группы. Повторить</button>
-                    ) : groups === undefined ? (
-                      <span className="selection-empty">Загрузка групп…</span>
-                    ) : groups.length === 0 ? (
-                      <span className="selection-empty">В направлении нет групп</span>
-                    ) : (
-                      <div className="lecture-form-group-options">
-                        <label className="selection-option">
-                          <input
-                            type="checkbox"
-                            checked={groups.every(group => selectedGroupIds.has(group.code))}
-                            onChange={event => pickGroups(id, event.target.checked ? undefined : [])}
-                          />
-                          Весь поток
-                        </label>
-                        {groups.map(group => (
-                          <label className="selection-option" key={group.code}>
+              <button type="button" className="btn" onClick={() => resolveDraft(applyLectureDraft(pendingDraft, initial))}>
+                {pendingDraft.base ? 'Перенести правки из черновика' : 'Восстановить старый черновик'}
+              </button>
+              <button type="button" className="btn" onClick={() => resolveDraft(initial)}>
+                Удалить черновик
+              </button>
+            </div>
+          )}
+          <fieldset className="lecture-form-fields" disabled={saving || pendingDraft !== null}>
+            <legend className="lecture-form-section-title">Основная информация</legend>
+            <label className="form-group lecture-form-wide">
+              Предмет
+              <select
+                className="form-input"
+                {...validationProps('subject')}
+                required
+                value={form.subject}
+                disabled={!options}
+                onChange={e => change({ ...form, subject: e.target.value })}
+              >
+                <option value="">Выберите предмет</option>
+                {options?.subjects.map(subject => <option key={subject.id} value={subject.id}>{subject.name}</option>)}
+              </select>
+            </label>
+            <label className="form-group">
+              Дата и время начала
+              <input
+                className="form-input"
+                {...validationProps('date')}
+                type="datetime-local"
+                required
+                value={form.date}
+                onChange={e => change({ ...form, date: e.target.value })}
+              />
+            </label>
+            <label className="form-group">
+              Длительность, мин
+              <input
+                className="form-input"
+                {...validationProps('duration')}
+                type="number"
+                min={1}
+                max={1440}
+                required
+                value={form.duration}
+                onChange={e => change({ ...form, duration: e.target.value })}
+              />
+            </label>
+            <label className="form-group">
+              Аудитория (необязательно)
+              <input className="form-input" maxLength={120} value={form.room} placeholder="Корпус и номер" onChange={e => change({ ...form, room: e.target.value })} />
+            </label>
+            <label className="form-group">
+              Камера (необязательно)
+              <input className="form-input" maxLength={120} list="lecture-camera-options" value={form.camera} placeholder="Название камеры" onChange={e => change({ ...form, camera: e.target.value })} />
+              <datalist id="lecture-camera-options">
+                {cameraLabels.map(label => <option key={label} value={label} />)}
+              </datalist>
+            </label>
+            <section className="lecture-form-wide lecture-form-audience" aria-labelledby="lecture-groups-title">
+              <h4 id="lecture-groups-title" tabIndex={-1} {...validationProps('groups')}>Потоки и группы</h4>
+              <p>Откройте направление, чтобы выбрать весь поток или отдельные группы.</p>
+              {!!options?.departments.length && (
+                <label className="form-group">
+                  Поиск потока
+                  <input className="form-input" type="search" value={streamQuery} placeholder="Код или название направления" onChange={e => setStreamQuery(e.target.value)} />
+                </label>
+              )}
+              {visibleDepartments?.length === 0 && <p>{search ? 'Потоки не найдены.' : 'Доступных направлений нет.'}</p>}
+              {unavailableDepartments.map(id => (
+                <p key={id} role="alert">
+                  Одно из выбранных направлений больше недоступно.{' '}
+                  <button className="selection-retry" type="button" onClick={() => pickGroups(id, [])}>Убрать из выбора</button>
+                </p>
+              ))}
+              <div className="lecture-form-departments">
+                {visibleDepartments?.map(department => {
+                  const id = department.id
+                  const groups = groupOptions[id]
+                  const active = form.departmentIds.includes(id)
+                  return (
+                    <details
+                      className="lecture-form-department"
+                      key={id}
+                      open={expandedIds.includes(id)}
+                      onToggle={event => {
+                        const open = event.currentTarget.open
+                        setExpandedIds(previous => previous.includes(id) === open
+                          ? previous
+                          : open ? [...previous, id] : previous.filter(value => value !== id))
+                      }}
+                    >
+                      <summary>{department.code} · {department.name}{active && ' · выбрано'}</summary>
+                      {groups === 'error' ? (
+                        <button className="selection-retry" type="button" onClick={() => {
+                          setGroupOptions(previous => ({ ...previous, [id]: undefined }))
+                        }}>Не удалось загрузить группы. Повторить</button>
+                      ) : groups === undefined ? (
+                        <span className="selection-empty">Загрузка групп…</span>
+                      ) : groups.length === 0 ? (
+                        <span className="selection-empty">В направлении нет групп</span>
+                      ) : (
+                        <div className="lecture-form-group-options">
+                          <label className="selection-option">
                             <input
                               type="checkbox"
-                              checked={selectedGroupIds.has(group.code)}
-                              onChange={() => pickGroups(id, toggleLectureGroup(groups, active ? form.groupOverrides[id] : [], group.code))}
+                              checked={groups.every(group => selectedGroupIds.has(group.code))}
+                              onChange={event => pickGroups(id, event.target.checked ? undefined : [])}
                             />
-                            {group.name || group.code}
+                            Весь поток
                           </label>
-                        ))}
-                      </div>
-                    )}
-                    {active && (groups === 'error' || groups?.length === 0) && (
-                      <button className="selection-retry" type="button" onClick={() => pickGroups(id, [])}>Убрать из выбора</button>
-                    )}
-                  </details>
-                )
-              })}
-            </div>
-            <p role="status">
-              Групп выбрано: {selected.groupIds.length} · Студентов: {selected.complete ? selected.studentCount ?? '—' : '—'}
-            </p>
-          </section>
-        </fieldset>
-        {storageFailed ? (
-          <p role="status">Браузер не дал сохранить черновик.</p>
-        ) : dirty && (
-          <p role="status">{form === restored.draft?.values ? 'Черновик восстановлен из браузера.' : 'Черновик сохранён в браузере.'}</p>
+                          {groups.map(group => (
+                            <label className="selection-option" key={group.code}>
+                              <input
+                                type="checkbox"
+                                checked={selectedGroupIds.has(group.code)}
+                                onChange={() => pickGroups(id, toggleLectureGroup(groups, active ? form.groupOverrides[id] : [], group.code))}
+                              />
+                              {group.name || group.code}
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                      {active && (groups === 'error' || groups?.length === 0) && (
+                        <button className="selection-retry" type="button" onClick={() => pickGroups(id, [])}>Убрать из выбора</button>
+                      )}
+                    </details>
+                  )
+                })}
+              </div>
+              <p className="lecture-selection-summary" role="status">
+                Групп выбрано: {selected.groupIds.length} · Студентов: {selected.complete ? selected.studentCount ?? '—' : '—'}
+              </p>
+            </section>
+          </fieldset>
+          {storageFailed ? (
+            <p role="status">Браузер не дал сохранить черновик.</p>
+          ) : dirty && (
+            <p role="status">{form === restored.draft?.values ? 'Черновик восстановлен из браузера.' : 'Черновик сохранён в браузере.'}</p>
+          )}
+        </div>
+        {error && (
+          <p className="lecture-form-error" id="lecture-form-error" role="alert" tabIndex={-1}>
+            {error.message}
+          </p>
         )}
-        {error && <p className="lecture-form-error" role="alert">{error}</p>}
         <div className="modal-actions">
           {dirty && (
-            <button className="btn" type="button" disabled={saving} onClick={() => change(initial)}>Сбросить черновик</button>
+            <button className="btn lecture-form-reset" type="button" disabled={saving} onClick={() => {
+              change(initial)
+              dialog.current?.querySelector('select')?.focus()
+            }}>Сбросить черновик</button>
           )}
           <button className="btn" type="button" disabled={saving} onClick={close}>Закрыть</button>
           <button className="btn primary" type="submit" disabled={saving || pendingDraft !== null || !options}>

@@ -53,6 +53,7 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
     useImperativeHandle() {},
     forwardRef: render => props => render(props, null),
   }
+  hooks.useLayoutEffect = hooks.useEffect
   const setTimeout = (callback, delay) => {
     const id = nextTimer++
     timers.set(id, { callback, at: now + delay })
@@ -62,7 +63,7 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
     location: { origin: 'https://example.test', protocol: 'https:', host: 'example.test' },
     devicePixelRatio: host.dpr ?? 1, setTimeout, clearTimeout: id => timers.delete(id),
     setInterval: setTimeout, clearInterval: id => timers.delete(id),
-    addEventListener() {}, removeEventListener() {},
+    addEventListener() {}, removeEventListener() {}, scrollY: 0, scrollTo() {},
     requestAnimationFrame: callback => setTimeout(callback, host.animationFrameMs ?? 0),
     cancelAnimationFrame: id => timers.delete(id),
   }
@@ -73,6 +74,21 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
     './CameraSender': { default: 'CameraSender', __esModule: true },
     ...extraModules,
   }
+  // Render the actual stateless workspace too, so refs and actions passed through
+  // its slots remain visible to the deterministic camera/canvas test host.
+  const workspaceExports = {}
+  const workspaceSource = readFileSync(new URL('../src/components/LectureWorkspace.tsx', import.meta.url), 'utf8')
+  const workspaceCompiled = ts.transpileModule(workspaceSource, { compilerOptions: {
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
+    jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true,
+  } }).outputText
+  vm.runInNewContext(workspaceCompiled, {
+    exports: workspaceExports, require: name => modules[name] ?? {}, Date,
+  })
+  modules['./LectureWorkspace'] = workspaceExports
+  const presentationComponents = new Set([
+    workspaceExports.default, workspaceExports.LectureAttendanceItem, workspaceExports.LectureVideoPlaceholder,
+  ])
   const source = readFileSync(new URL(file, import.meta.url), 'utf8').replaceAll('import.meta.env', '({})')
   const compiled = ts.transpileModule(source, { compilerOptions: {
     target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
@@ -91,6 +107,7 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
   function visit(node) {
     if (!node || typeof node !== 'object') return
     if (Array.isArray(node)) { node.forEach(visit); return }
+    if (presentationComponents.has(node.type)) { visit(node.type(node.props)); return }
     nodes.push(node)
     if (node.type === 'video' && node.props.ref) node.props.ref.current = video
     if (node.type === 'canvas' && node.props.ref) node.props.ref.current = canvas
@@ -256,6 +273,138 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
   assert.equal(count(), 0)
   assert.equal(exports.length, 1)
   assert.deepEqual(alerts, [])
+})
+
+test('a pending start keeps the same lecture accessible and a failed start does not follow navigation', async t => {
+  const alerts = []
+  let rejectCamera
+  const view = renderComponent('../src/components/LectureView.tsx', {
+    './TeacherLectureList': { default: 'TeacherLectureList', __esModule: true },
+    axios: {
+      isAxiosError: () => false,
+      create: () => ({ interceptors: { request: { use() {} } } }),
+    },
+  }, {}, {
+    sender: { prepare: () => new Promise((_, reject) => { rejectCamera = reject }), stop() {} },
+    alert: message => alerts.push(message),
+  })
+  t.after(() => view.unmount())
+  const catalog = () => view.find(node => node.type === 'TeacherLectureList')
+  const status = () => view.find(node => node.props.className === 'lecture-status').children[1].props.children
+  const back = () => { view.find(node => node.props.className === 'btn workspace-back').onClick(); view.flush() }
+
+  catalog().onStart({ id: 8 })
+  view.flush()
+  assert.equal(status(), 'Подключение')
+  back()
+  assert.equal(catalog().busy, true)
+  assert.equal(catalog().activeId, 8)
+  catalog().onOpen({ id: 8 })
+  rejectCamera(new Error('Нет камеры'))
+  await new Promise(resolve => setImmediate(resolve))
+  view.flush()
+  assert.equal(status(), 'Ошибка')
+  assert.match(alerts[0], /Нет камеры/)
+  back()
+  assert.equal(catalog().busy, false)
+  catalog().onOpen({ id: 9 })
+  view.flush()
+  assert.equal(status(), 'Ожидание')
+})
+
+test('attendance and a pending session CSV stay with their lecture across catalog navigation', async t => {
+  const reads = [], exports = [], alerts = []
+  let socket
+  const view = renderComponent('../src/components/LectureView.tsx', {
+    './TeacherLectureList': { default: 'TeacherLectureList', __esModule: true },
+    '../services/api': {
+      getRunObservations: (id, runId, signal) =>
+        new Promise(resolve => reads.push({ id, runId, signal, resolve })),
+    },
+    '../utils/lecturePresence': { addObservation, presenceLabel },
+    '../utils/lectureStatusSync': { waitForLectureStatus: async () => true },
+    '../utils/exportXlsx': {
+      exportAttendanceToXlsx: rows => exports.push(Array.from(rows, row => row.id)),
+    },
+    axios: {
+      isAxiosError: () => false,
+      create: () => ({ interceptors: { request: { use() {} } },
+        post: async url => url.endsWith('/end')
+          ? { data: { archive_error: 'delayed' } }
+          : { data: { run_id: 'run-a' } },
+      }),
+    },
+  }, {}, {
+    WebSocket: class {
+      static OPEN = 1
+      readyState = 0
+      constructor() { socket = this }
+      close() {}
+    },
+    alert: message => alerts.push(message),
+    sender: { prepare: async () => {}, start: async () => {}, stop() {}, isRunning: () => true },
+  })
+  t.after(() => view.unmount())
+  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); view.flush(); view.tick(0) }
+  const catalog = () => view.find(node => node.type === 'TeacherLectureList')
+  const visit = id => { catalog().onOpen({ id }); view.flush() }
+  const back = () => { view.find(node => node.props.className === 'btn workspace-back').onClick(); view.flush() }
+  const button = label => view.find(node => node.type === 'button' && node.props.children === label)
+  const csv = () => button('Скачать .csv (сессия)')
+  const count = () => view.find(node => node.props.className === 'badge').children
+  const status = () => view.find(node => node.props.className === 'lecture-status').children[1].props.children
+  const observation = isu => ({
+    lecture_id: 1, run_id: 'run-a', user: { isu }, observed_at: '2026-03-01T10:00:00Z',
+  })
+  const completed = { data: { lecture_id: 1, run_id: 'run-a', state: 'completed', observations: [observation('102')] } }
+
+  catalog().onStart({ id: 1 })
+  await settle()
+  const hint = view.find(node => node.props.className === 'workspace-attendance-empty').children[1].props.children
+  assert.doesNotMatch(hint, /после запуска/)
+  socket.onmessage({ data: JSON.stringify(observation('101')) })
+  view.tick(0)
+  assert.equal(count(), 1)
+  back()
+  visit(1)
+  assert.equal(count(), 1)
+  await button('Остановить лекцию').onClick()
+  await settle()
+  assert.equal(status(), 'Завершается')
+
+  back()
+  visit(2)
+  assert.equal(count(), 0)
+  assert.equal(status(), 'Ожидание')
+  assert.equal(view.find(node => node.props.role === 'alert'), undefined)
+  reads[0].resolve(completed)
+  await settle()
+  assert.equal(count(), 0)
+  assert.equal(status(), 'Ожидание')
+  assert.equal(csv().disabled, true)
+  await csv().onClick()
+  assert.equal(reads.length, 1)
+  assert.equal(button('Скачать .csv (по лекциям)').disabled, false)
+
+  back()
+  visit(1)
+  assert.equal(count(), 2)
+  assert.equal(status(), 'Остановлена')
+  assert.equal(csv().disabled, false)
+  const abandoned = csv().onClick()
+  back()
+  visit(2)
+  assert.equal(reads[1].signal.aborted, true)
+  reads[1].resolve(completed)
+  await abandoned
+  assert.deepEqual(exports, [])
+  assert.deepEqual(alerts, [])
+  back()
+  visit(1)
+  const current = csv().onClick()
+  reads[2].resolve(completed)
+  await current
+  assert.deepEqual(exports, [['101', '102']])
 })
 
 function overlay(t) {

@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState, useContext, useCallback } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useContext, useCallback } from 'react'
 import { AuthContext } from '../contexts/AuthContext'
-import { lectureStatus, type Detection, type Lecture } from '../types'
+import type { Detection, Lecture } from '../types'
 import { exportAttendanceToXlsx, exportSessionsToXlsx } from '../utils/exportXlsx'
 import './lecture.css'
+import LectureWorkspace, { LectureAttendanceItem, LectureVideoPlaceholder } from './LectureWorkspace'
 import axios from 'axios'
 import { AuthTokenStorage } from '../services/authToken'
 import TeacherLectureList from './TeacherLectureList'
 import LectureForm from './LectureForm'
 import { waitForLectureStatus } from '../utils/lectureStatusSync'
-import TeacherAnalytics from './TeacherAnalytics'
+import TeacherAnalyticsDialog from './TeacherAnalyticsDialog'
 import CameraSender from './CameraSender'
 import type { CameraSenderHandle, CameraShift, FaceTrack } from './CameraSender'
 import type { CameraFrameResult, CameraStreamState } from '../services/cameraStream'
@@ -57,15 +58,15 @@ const endLectureFrame = async (lectureId: number, body: any = { if_unused: false
   return frameApi.post<{ archive_error?: string | null }>(`api/lectures/${encodeURIComponent(String(lectureId))}/end`, body)
 }
 
-function fmtMs(ms: number) {
-  if (!ms || ms <= 0) return '0s'
-  const s = Math.floor(ms / 1000)
+function fmtMs(ms: number, format: 'display' | 'csv') {
+  const [hours, minutes, seconds] = format === 'csv' ? ['h', 'm', 's'] : [' ч', ' мин', ' с']
+  const s = Math.max(0, Math.floor(ms / 1000)) || 0
   const hh = Math.floor(s / 3600)
   const mm = Math.floor((s % 3600) / 60)
   const ss = s % 60
-  if (hh > 0) return `${hh}h ${String(mm).padStart(2, '0')}m`
-  if (mm > 0) return `${mm}m ${String(ss).padStart(2, '0')}s`
-  return `${ss}s`
+  if (hh > 0) return `${hh}${hours} ${String(mm).padStart(2, '0')}${minutes}`
+  if (mm > 0) return `${mm}${minutes} ${String(ss).padStart(2, '0')}${seconds}`
+  return `${ss}${seconds}`
 }
 
 type AttendanceEntry = {
@@ -83,6 +84,27 @@ type AttendanceObservation = Omit<AttendanceEntry, 'history'> & {
   runId: string | null
 }
 type LectureRun = { lectureId: number; runId: string | null }
+
+const sessionLabels = {
+  idle: 'Ожидание', starting: 'Подключение', running: 'Идёт', stopping: 'Остановка',
+  finalizing: 'Завершается', error: 'Ошибка', stopped: 'Остановлена', interrupted: 'Прервана',
+}
+type SessionStatus = keyof typeof sessionLabels
+
+function emptyAttendanceMessage(status: SessionStatus, canJoin: boolean) {
+  switch (status) {
+    case 'starting': return 'Подключаем камеру и загружаем отметки.'
+    case 'running': return 'Здесь появятся студенты, которых распознает камера.'
+    case 'stopping':
+    case 'finalizing': return 'Проверяем последние отметки посещаемости.'
+    case 'stopped':
+    case 'interrupted': return 'Список этого запуска пуст.'
+    case 'error': return 'Проверьте подключение и повторите попытку.'
+    case 'idle': return canJoin
+      ? 'Подключитесь к лекции, чтобы увидеть отметки студентов.'
+      : 'Распознанные студенты появятся здесь после запуска лекции.'
+  }
+}
 
 function toObservation(run: LectureRun, observedAt: number, detection: Detection): AttendanceObservation | null {
   const student = detection.user
@@ -238,10 +260,15 @@ export default function LectureView() {
   const faceExpiryTimerRef = useRef<number | null>(null)
   const overlayRafRef = useRef<number | null>(null)
   const [attendance, setAttendance] = useState<Record<string, AttendanceEntry>>({})
-  const [status, setStatus] = useState<'idle'|'starting'|'running'|'stopping'|'finalizing'|'error'|'stopped'|'interrupted'>('idle')
+  const [runStatus, setRunStatus] = useState<SessionStatus>('idle')
+  const [startAttempt, setStartAttempt] = useState<{ lectureId: number; status: 'starting' | 'error' } | null>(null)
+  const preparingId = startAttempt?.status === 'starting' ? startAttempt.lectureId : null
+  const status = preparingId === null ? runStatus : 'starting'
   const [stopError, setStopError] = useState('')
   const [archiveWarning, setArchiveWarning] = useState('')
-  const [activeLectureId, setActiveLectureId] = useState<number | null>(null)
+  // Keep the most recent session while browsing other lectures, including during final reconciliation.
+  const [session, setSession] = useState<{ lectureId: number; active: boolean } | null>(null)
+  const activeLectureId = session?.active ? session.lectureId : null
   const currentLectureId = useRef<number | null>(null)
   const currentRunId = useRef<string | null>(null)
   const lastStoppedRunRef = useRef<LectureRun | null>(null)
@@ -260,6 +287,8 @@ export default function LectureView() {
   const [deleteError, setDeleteError] = useState('')
   const [cameraOverrideFor, setCameraOverrideFor] = useState<number | null>(null)
   const [catalogOpen, setCatalogOpen] = useState(true)
+  const pageRef = useRef<HTMLDivElement>(null)
+  const catalogReturn = useRef<{ scrollY: number; lectureId: number; trigger: Element | null } | null>(null)
   const [listError, setListError] = useState('')
   const [loading, setLoading] = useState(true)
   const listRequest = useRef(0)
@@ -269,6 +298,32 @@ export default function LectureView() {
   const [statusSyncError, setStatusSyncError] = useState('')
   const teacherIsu = String(user?.isu ?? user?.id ?? '')
   const [showAnalyticsModal, setShowAnalyticsModal] = useState(false)
+  const sessionExport = useRef<AbortController | null>(null)
+
+  useLayoutEffect(() => {
+    const page = pageRef.current
+    const origin = catalogReturn.current
+    if (!catalogOpen) {
+      window.scrollTo(0, 0)
+      page?.querySelector<HTMLButtonElement>('.workspace-back')?.focus({ preventScroll: true })
+      return () => sessionExport.current?.abort()
+    }
+    if (!origin || !page) return
+    catalogReturn.current = null
+    window.scrollTo(0, origin.scrollY)
+    const card = page.querySelector(`article[data-lecture-id="${origin.lectureId}"]`)
+    const trigger = origin.trigger
+    const target = trigger instanceof HTMLButtonElement && card?.contains(trigger) && !trigger.disabled
+      ? trigger
+      : card?.querySelector<HTMLButtonElement>('.catalog-open:enabled')
+    if (target) {
+      target.focus({ preventScroll: true })
+      const bounds = target.getBoundingClientRect()
+      if (bounds.bottom <= 0 || bounds.top >= window.innerHeight) target.scrollIntoView({ block: 'nearest' })
+    } else {
+      page.querySelector<HTMLInputElement>('.catalog-search input')?.focus()
+    }
+  }, [catalogOpen])
 
   const subscriptionsRef = useRef<Set<number>>(new Set())
   const reconnectTimerRef = useRef<number | null>(null)
@@ -585,13 +640,13 @@ export default function LectureView() {
     }
   }
 
-  const displayedRun = (): LectureRun | null => currentLectureId.current === null
+  const trackedRun = (): LectureRun | null => currentLectureId.current === null
     ? lastStoppedRunRef.current
     : { lectureId: currentLectureId.current, runId: currentRunId.current }
 
-  const runIsDisplayed = (run: LectureRun) => {
-    const displayed = displayedRun()
-    return mountedRef.current && displayed?.lectureId === run.lectureId && displayed.runId === run.runId
+  const isTrackedRun = (run: LectureRun) => {
+    const tracked = trackedRun()
+    return mountedRef.current && tracked?.lectureId === run.lectureId && tracked.runId === run.runId
   }
 
   const flushPending = () => {
@@ -602,7 +657,7 @@ export default function LectureView() {
       setDetections(detections)
     }
 
-    const observations = pendingUpsertsRef.current.filter(runIsDisplayed)
+    const observations = pendingUpsertsRef.current.filter(isTrackedRun)
     pendingUpsertsRef.current = []
     if (observations.length === 0) return
     for (const observation of observations) {
@@ -642,15 +697,15 @@ export default function LectureView() {
     observationSync.current = controller
     const refresh = async () => {
       observationTimer.current = null
-      if (controller.signal.aborted || !runIsDisplayed(run)) return
+      if (controller.signal.aborted || !isTrackedRun(run)) return
       try {
         const { observations, state } = await readSaved(run, controller.signal)
-        if (controller.signal.aborted || !runIsDisplayed(run)) return
+        if (controller.signal.aborted || !isTrackedRun(run)) return
         pendingUpsertsRef.current = pendingUpsertsRef.current.concat(observations)
         scheduleFlush()
         if (!waitForCompletion) return
         if (state === 'completed' || state === 'interrupted') {
-          setStatus(previous => {
+          setRunStatus(previous => {
             if (previous !== 'finalizing') return previous
             return state === 'completed' ? 'stopped' : 'interrupted'
           })
@@ -659,7 +714,7 @@ export default function LectureView() {
       } catch {
         // A subscription can be acknowledged before the backend registers its run.
       }
-      if (!controller.signal.aborted && runIsDisplayed(run)) {
+      if (!controller.signal.aborted && isTrackedRun(run)) {
         observationTimer.current = window.setTimeout(() => { void refresh() }, 2000)
       }
     }
@@ -682,7 +737,7 @@ export default function LectureView() {
       if (parsed.lecture_id != null && Number(parsed.lecture_id) !== lectureId) return
       if (parsed.type === 'subscribed') {
         const subscription = subscriptionRef.current
-        if (subscription && parsed.request_id === subscription.id && runIsDisplayed(subscription.run)) {
+        if (subscription && parsed.request_id === subscription.id && isTrackedRun(subscription.run)) {
           reconcileObservations(subscription.run)
         }
         return
@@ -834,7 +889,7 @@ export default function LectureView() {
     }
     if (sessionActionRef.current || currentLectureId.current === null) return
     if (state === 'error' || state === 'idle') {
-      setStatus('error')
+      setRunStatus('error')
     }
   }, [clearLocalFaces])
 
@@ -911,9 +966,7 @@ export default function LectureView() {
     sessionActionRef.current = 'starting'
     let startedLectureId: number | null = null
     try {
-      setStatus('starting')
-      setStopError('')
-      setArchiveWarning('')
+      setStartAttempt({ lectureId, status: 'starting' })
       const sender = cameraSenderRef.current
       if (!sender) throw new Error('Камера ещё не готова к запуску')
       const preferredCamera = cameraOverrideFor === lectureId
@@ -936,7 +989,12 @@ export default function LectureView() {
       setLastFrameReceivedAt(null)
       setNow(Date.now())
       void synchronizeLectureStatus(finalId, 'running')
-      setActiveLectureId(finalId)
+      setStartAttempt(null)
+      setRunStatus('starting')
+      setStopError('')
+      setArchiveWarning('')
+      setSession({ lectureId: finalId, active: true })
+      lastStoppedRunRef.current = null
 
       // Connect events WebSocket (backend → frontend for recognition results)
       sendSubscribe(finalId)
@@ -946,17 +1004,16 @@ export default function LectureView() {
       await sender.start()
       if (!mountedRef.current) return
       if (!sender.isRunning()) throw new Error('Видеопоток прервался при запуске')
-      setStatus('running')
+      setRunStatus('running')
     } catch (err: unknown) {
       if (!mountedRef.current) return
       cameraSenderRef.current?.stop()
+      setStartAttempt(startedLectureId === null ? { lectureId, status: 'error' } : null)
       if (startedLectureId !== null) {
         subscriptionsRef.current.delete(startedLectureId)
+        closeEventsWs()
+        setRunStatus('error')
       }
-      closeEventsWs()
-      currentLectureId.current = startedLectureId
-      setActiveLectureId(startedLectureId)
-      setStatus('error')
       alert((startedLectureId === null ? 'Не удалось запустить лекцию: ' : 'Не удалось запустить видеопоток: ') + lectureErrorMessage(err) +
         (startedLectureId !== null ? '. Нажмите «Подключить видео повторно» или «Остановить лекцию».' : ''))
     } finally {
@@ -968,18 +1025,18 @@ export default function LectureView() {
     const lectureId = currentLectureId.current
     if (lectureId === null || sessionActionRef.current) return
     sessionActionRef.current = 'retrying'
-    setStatus('starting')
+    setRunStatus('starting')
     try {
       const sender = cameraSenderRef.current
       if (!sender) throw new Error('Камера ещё не готова к запуску')
       sendSubscribe(lectureId)
       await sender.start()
       if (!sender.isRunning()) throw new Error('Видеопоток прервался при подключении')
-      if (mountedRef.current) setStatus('running')
+      if (mountedRef.current) setRunStatus('running')
     } catch (err: unknown) {
       if (!mountedRef.current) return
       cameraSenderRef.current?.stop()
-      setStatus('error')
+      setRunStatus('error')
       alert('Не удалось подключить видео: ' + lectureErrorMessage(err))
     } finally {
       sessionActionRef.current = null
@@ -992,7 +1049,7 @@ export default function LectureView() {
     setStopError('')
     statusSync.current?.abort()
     const lid = currentLectureId.current
-    setStatus('stopping')
+    setRunStatus('stopping')
     try {
       const presentIds = new Set(Object.keys(attendance))
       for (const observation of pendingUpsertsRef.current) {
@@ -1018,15 +1075,15 @@ export default function LectureView() {
         if (run.runId !== null) stoppedRunsRef.current.set(run.runId, run)
         currentLectureId.current = null
         currentRunId.current = null
-        setActiveLectureId(null)
-        setStatus(run.runId === null ? 'stopped' : 'finalizing')
+        setSession({ lectureId: lid, active: false })
+        setRunStatus(run.runId === null ? 'stopped' : 'finalizing')
         reconcileObservations(run, true)
       } else {
-        setStatus('stopped')
+        setRunStatus('stopped')
       }
       if (lid !== null) void synchronizeLectureStatus(lid, 'completed')
     } catch (err: unknown) {
-      setStatus('error')
+      setRunStatus('error')
       setStopError(String(lectureErrorMessage(err)))
     }
     finally {
@@ -1040,30 +1097,36 @@ export default function LectureView() {
     }
   }
 
-  const exportBlocked = status === 'stopping' || status === 'finalizing' || Boolean(stopError)
+  const showSession = session?.lectureId === selectedLectureId && preparingId === null
+  const exportBlocked = status === 'starting' || status === 'stopping' || status === 'finalizing' || Boolean(stopError)
   const pendingExportMessage = 'Сервер ещё завершает запуск. Повторите выгрузку после завершения.'
 
   const exportCurrentSession = async () => {
-    if (exportBlocked) return
-    const run = displayedRun()
+    const run = trackedRun()
+    if (catalogOpen || exportBlocked || !run || run.lectureId !== selectedLectureId) return
+    sessionExport.current?.abort()
+    const controller = new AbortController()
+    sessionExport.current = controller
+    const stillSelected = () => !controller.signal.aborted && isTrackedRun(run) && !sessionActionRef.current
     try {
-      const { observations: saved, state } = run ? await readSaved(run) : { observations: [], state: null }
-      if (run && !runIsDisplayed(run)) return
-      if (sessionActionRef.current === 'stopping') return
-      if (run?.runId && lastStoppedRunRef.current?.runId === run.runId && state === 'running') {
+      const { observations: saved, state } = await readSaved(run, controller.signal)
+      if (!stillSelected()) return
+      if (run.runId && lastStoppedRunRef.current?.runId === run.runId && state === 'running') {
         alert(pendingExportMessage)
         return
       }
-      const pending = pendingUpsertsRef.current.filter(runIsDisplayed)
+      const pending = pendingUpsertsRef.current.filter(isTrackedRun)
       const entries = mergeAttendance(attendance, [...pending, ...saved])
       const arr = Object.values(entries).map(({ isu, name, history }) => ({
         id: isu, name: name ?? isu,
         totalMs: history.times.length === 1 ? null : history.totalMs,
-        total: history.times.length === 1 ? 'Недостаточно наблюдений' : fmtMs(history.totalMs),
+        total: history.times.length === 1 ? 'Недостаточно наблюдений' : fmtMs(history.totalMs, 'csv'),
       }))
       exportAttendanceToXlsx(arr, 'lecture_session.csv')
     } catch (error) {
-      if (run && runIsDisplayed(run)) alert('Не удалось получить наблюдения для выгрузки: ' + lectureErrorMessage(error))
+      if (stillSelected()) alert('Не удалось получить наблюдения для выгрузки: ' + lectureErrorMessage(error))
+    } finally {
+      if (sessionExport.current === controller) sessionExport.current = null
     }
   }
 
@@ -1096,13 +1159,18 @@ export default function LectureView() {
 
   const selected = lectures.find(l => l.id === selectedLectureId)
   const busy = activeLectureId !== null || status === 'starting' || status === 'stopping'
+  const visibleStatus = startAttempt?.lectureId === selectedLectureId
+    ? startAttempt.status
+    : showSession ? runStatus : 'idle'
+  const students = showSession ? Object.values(attendance) : []
   const openLecture = (lecture: Lecture) => {
+    catalogReturn.current = { scrollY: window.scrollY, lectureId: lecture.id, trigger: document.activeElement }
     setSelectedLectureId(lecture.id)
     setCatalogOpen(false)
   }
 
   return (
-    <div className="lecture-page layout-wide">
+    <div ref={pageRef} className="lecture-page layout-wide">
       {statusSyncError && <p role="alert">{statusSyncError}</p>}
       <TeacherLectureList
         hidden={!catalogOpen}
@@ -1112,7 +1180,7 @@ export default function LectureView() {
         loading={loading}
         busy={busy || deletingId !== null}
         deletingId={deletingId}
-        activeId={activeLectureId}
+        activeId={preparingId ?? activeLectureId}
         syncingId={syncingLectureId}
         onRetry={() => { void loadTeacherLectures() }}
         onCreate={() => setForm({})}
@@ -1124,126 +1192,109 @@ export default function LectureView() {
           void startSession(lecture.id)
         }}
       />
-      <div className="lecture-main-container" hidden={catalogOpen}>
-        <div className="lecture-left">
-          <div className="lecture-top-row">
-            <div className="lecture-selector">
-              <button
-                className="btn"
-                onClick={() => {
-                  setCatalogOpen(true)
-                  void loadTeacherLectures()
-                }}
-              >
-                К списку лекций
-              </button>
-              {selected && (
-                <div>
-                  <h2>{selected.subject_name}</h2>
-                  <p>
-                    {new Date(selected.date).toLocaleString('ru-RU')} · {syncingLectureId === selected.id ? 'Обновляем статус…' : lectureStatus[selected.status]}
-                  </p>
-                  <p>Направления: {selected.department_codes.join(', ') || '—'}</p>
-                  <p>Группы: {selected.group_ids.join(', ') || '—'}</p>
-                  <p>Длительность: {selected.duration_minutes ?? 90} мин</p>
-                  {selected.room && <p>Аудитория: {selected.room}</p>}
-                  {selected.camera && <p>Камера: {selected.camera}</p>}
-                </div>
-              )}
-            </div>
-
-            <div className="lecture-controls">
-              <CameraSender
-                ref={cameraSenderRef}
-                getLectureId={getLectureId}
-                getRunId={getRunId}
-                frameWsBase={FRAME_WS_BASE}
-                onLocalDetections={handleLocalDetections}
-                onServerEvent={handleServerEvent}
-                onStream={handleStream}
-                onStateChange={handleCameraState}
-                onDeviceSelect={() => setCameraOverrideFor(selected?.id ?? null)}
-                showControls={false}
-                disabled={status === 'starting' || status === 'stopping'}
-              />
-
-              <div className="lecture-actions unified">
-                {status !== 'running' && activeLectureId === null ? (
-                  <button
-                    className="btn primary"
-                    onClick={() => startSession()}
-                    disabled={busy || !selected || syncingLectureId === selected.id}
-                  >
-                    {selected?.status === 'running' ? 'Подключиться' : 'Начать лекцию'}
-                  </button>
-                ) : (
-                  <button className="btn secondary" onClick={stopSession} disabled={status === 'starting' || status === 'stopping'}>
-                    {stopError ? 'Повторить остановку' : 'Остановить лекцию'}
-                  </button>
-                )}
-                {status === 'error' && activeLectureId !== null && !stopError && (
-                  <button className="btn primary" onClick={retryVideo}>Подключить видео повторно</button>
-                )}
-                <button className="btn" onClick={exportCurrentSession} disabled={exportBlocked}>Скачать .csv (сессия)</button>
-                <button className="btn" onClick={exportByLectures} disabled={exportBlocked}>Скачать .csv (по лекциям)</button>
-                <button className="btn" onClick={() => setShowAnalyticsModal(true)}>Аналитика</button>
-                <div className="lecture-status">Статус: <strong>{status === 'finalizing' ? 'Завершается' : status === 'interrupted' ? 'Прервана' : status}</strong></div>
-                {(stopError || archiveWarning) && <p role="alert">{stopError || archiveWarning}</p>}
-              </div>
-            </div>
+      <LectureWorkspace
+        hidden={catalogOpen}
+        lecture={selected}
+        syncing={syncingLectureId === selected?.id}
+        onBack={() => {
+          setCatalogOpen(true)
+          void loadTeacherLectures()
+        }}
+        camera={
+          <CameraSender
+            ref={cameraSenderRef}
+            getLectureId={getLectureId}
+            getRunId={getRunId}
+            frameWsBase={FRAME_WS_BASE}
+            onLocalDetections={handleLocalDetections}
+            onServerEvent={handleServerEvent}
+            onStream={handleStream}
+            onStateChange={handleCameraState}
+            onDeviceSelect={() => setCameraOverrideFor(selected?.id ?? null)}
+            showControls={false}
+            disabled={status === 'starting' || status === 'stopping'}
+          />
+        }
+        actions={<>
+          {activeLectureId === null ? (
+            <button
+              className="btn primary"
+              onClick={() => startSession()}
+              disabled={busy || !selected || syncingLectureId === selected.id}
+            >
+              {selected?.status === 'running' ? 'Подключиться' : 'Начать лекцию'}
+            </button>
+          ) : (
+            <button className="btn secondary" onClick={stopSession} disabled={status === 'starting' || status === 'stopping'}>
+              {stopError ? 'Повторить остановку' : 'Остановить лекцию'}
+            </button>
+          )}
+          {visibleStatus === 'error' && activeLectureId !== null && !stopError && (
+            <button className="btn primary" onClick={retryVideo}>Подключить видео повторно</button>
+          )}
+          <div className="lecture-status">Статус: <strong>{sessionLabels[visibleStatus]}</strong></div>
+          {showSession && (stopError || archiveWarning) && (
+            <p role="alert">{stopError || archiveWarning}</p>
+          )}
+        </>}
+        reports={<>
+          <button
+            className="btn"
+            onClick={exportCurrentSession}
+            disabled={exportBlocked || !showSession}
+            title={!showSession ? 'Сначала запустите лекцию или подключитесь к ней' : undefined}
+          >Скачать .csv (сессия)</button>
+          <button className="btn" onClick={exportByLectures} disabled={exportBlocked}>Скачать .csv (по лекциям)</button>
+          <button
+            className="btn"
+            aria-haspopup="dialog"
+            onClick={event => {
+              event.currentTarget.focus({ preventScroll: true })
+              setShowAnalyticsModal(true)
+            }}
+          >Аналитика</button>
+        </>}
+        video={<>
+          <video
+            ref={videoRef}
+            className="video-img"
+            aria-label="Трансляция с камеры"
+            tabIndex={-1}
+            autoPlay
+            muted
+            playsInline
+            style={{ display: hasFrame ? '' : 'none' }}
+          />
+          <canvas ref={canvasRef} className="video-canvas" />
+          {!hasFrame && visibleStatus !== 'running' && <LectureVideoPlaceholder />}
+        </>}
+        attendance={students.length === 0 ? (
+          <div className="workspace-attendance-empty">
+            <strong>Нет отметок</strong>
+            <span>{emptyAttendanceMessage(visibleStatus, selected?.status === 'running')}</span>
           </div>
-
-          <div className="video-frame large">
-            <video
-              ref={videoRef}
-              className="video-img"
-              autoPlay
-              muted
-              playsInline
-              style={{ display: hasFrame ? '' : 'none' }}
+        ) : students.map(student => {
+          const lastSeen = student.history.times[student.history.times.length - 1]
+          return (
+            <LectureAttendanceItem
+              key={student.isu}
+              name={student.name ?? student.isu}
+              patronymic={student.patronymic}
+              isu={student.isu}
+              group={student.group}
+              duration={student.history.times.length === 1 ? 'Недостаточно наблюдений' : fmtMs(student.history.totalMs, 'display')}
+              presence={presenceLabel(lastSeen, lastFrameReceivedAt, eventsConnected, now)}
+              lastSeen={new Date(lastSeen).toLocaleTimeString()}
             />
-            <canvas ref={canvasRef} className="video-canvas" />
-            {!hasFrame && status !== 'running' && (
-              <div className="video-placeholder">Нет видео — нажмите «Начать лекцию»</div>
-            )}
-          </div>
-        </div>
-
-        <aside className="detected-panel">
-          <div className="detected-header">
-            <h3>Распознанные за запуск <span className="badge">{Object.keys(attendance).length}</span></h3>
-            <button className="btn ghost" onClick={() => { setAttendance({}); setDetections([]) }}>Очистить</button>
-          </div>
-
-          <div className="detected-list">
-            {Object.values(attendance).length === 0 ? (
-              <div className="muted">Пока никого не обнаружено</div>
-            ) : (
-              Object.values(attendance).map(a => {
-                const lastSeen = a.history.times[a.history.times.length - 1]
-                const label = presenceLabel(lastSeen, lastFrameReceivedAt, eventsConnected, now)
-                return (
-                  <div className="detected-item" key={a.isu}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                      <div>
-                        <div style={{ fontWeight: 700 }}>{a.name ?? a.isu}</div>
-                        <div style={{ color: '#6b7280' }}>{a.patronymic ? `${a.patronymic}` : ''}</div>
-                        <div style={{ color: '#374151', marginTop: 6 }}>ISU: {a.isu}</div>
-                        <div style={{ color: '#374151', marginTop: 6 }}>Группа: {a.group ?? '—'}</div>
-                      </div>
-                      <div style={{ textAlign: 'right' }}>
-                        <div style={{ fontWeight: 700 }}>{a.history.times.length === 1 ? 'Недостаточно наблюдений' : fmtMs(a.history.totalMs)}</div>
-                        <div style={{ color: '#6b7280', fontSize: 12 }}>{label}</div>
-                        <div style={{ color: '#9ca3af', fontSize: 12, marginTop: 6 }}>Последнее появление: {new Date(lastSeen).toLocaleTimeString()}</div>
-                      </div>
-                    </div>
-                  </div>
-                )
-              })
-            )}
-          </div>
-        </aside>
-      </div>
+          )
+        })}
+        attendanceCount={students.length}
+        onClear={() => {
+          if (!showSession) return
+          setAttendance({})
+          setDetections([])
+        }}
+      />
 
       {form && teacherIsu && (
         <LectureForm
@@ -1258,19 +1309,8 @@ export default function LectureView() {
         />
       )}
 
-      {showAnalyticsModal && (
-        <div className="modal-overlay">
-          <div className="modal-content analytics-modal">
-            <div className="modal-header">
-              <h3>Аналитика посещаемости</h3>
-              <button className="modal-close" onClick={() => setShowAnalyticsModal(false)}>×</button>
-            </div>
-            <div className="modal-body analytics-modal-body">
-              <TeacherAnalytics />
-            </div>
-          </div>
-        </div>
-      )}
+      {showAnalyticsModal && <TeacherAnalyticsDialog onClose={() => setShowAnalyticsModal(false)} />}
+
     </div>
   )
 }
