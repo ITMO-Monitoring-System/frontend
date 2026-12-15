@@ -309,8 +309,10 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   return (
     <div className="camera-sender">
       <div className="camera-sender-row">
-        <div className="camera-device-field">
-          <div className="camera-field-label">Камера браузера</div>
+        <label className="camera-device-field">
+          <span className="camera-field-label">
+            Камера<span> браузера</span>
+          </span>
           <select
             aria-label="Камера браузера"
             value={activeDeviceId}
@@ -324,10 +326,9 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
               </option>
             ))}
           </select>
-        </div>
+        </label>
 
-        <div className="camera-fps-field">
-          <div className="camera-field-label">FPS</div>
+        <label className="camera-fps-field">
           <input
             type="range"
             aria-label="Частота кадров"
@@ -337,8 +338,8 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
             onChange={(e) => setFps(Number(e.target.value))}
             disabled={connecting || disabled}
           />
-          <div className="camera-fps-value">{fps} fps</div>
-        </div>
+          <span className="camera-fps-value">{fps} fps</span>
+        </label>
 
         <div className="camera-sender-buttons">
           <button className="btn ghost" onClick={handleRequestPermission} disabled={running || connecting || disabled}>
@@ -359,30 +360,32 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
       {/* Hidden video element for camera capture */}
       <video
         ref={videoRef}
+        aria-hidden="true"
+        tabIndex={-1}
         autoPlay
         muted
         playsInline
-        style={{ width: 0, height: 0, position: 'absolute', opacity: 0 }}
+        style={{ width: 0, height: 0, position: 'absolute', opacity: 0, pointerEvents: 'none' }}
       />
 
       {displayError && (
-        <div className="camera-error">
+        <div className="camera-error" role="alert">
           {displayError}
         </div>
       )}
 
       {cameraMode && (
         <div className="camera-mode">
-          Поток камеры: {cameraMode.width}×{cameraMode.height}
-          {cameraMode.frameRate ? ` • ${cameraMode.frameRate} fps` : ''}
-          {' • без масштабирования браузером'}
+          {cameraMode.width}×{cameraMode.height}
+          {cameraMode.frameRate ? ` · ${cameraMode.frameRate} fps` : ''}
+          {' · без масштабирования'}
         </div>
       )}
 
       <div className="camera-sender-status">
         {running ? `Отправка ${fps} fps` : connecting ? 'Подключение…' : 'Ожидание'}
-        {cameraMode ? ' • камера готова' : ''}
-        {running ? ' • WS подключён' : ''}
+        {cameraMode ? ' · камера готова' : ''}
+        {running ? ' · WS подключён' : ''}
       </div>
     </div>
   )

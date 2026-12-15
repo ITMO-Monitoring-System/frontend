@@ -2,24 +2,37 @@
 body:has(.lecture-catalog:not([hidden])) {
   background-attachment: fixed;
 }
+
+html:has(.lecture-catalog:not([hidden])) {
+  scrollbar-gutter: stable;
+}
+
+html:has(.lecture-form-dialog[open]) {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
 .lecture-page:has(> .lecture-catalog:not([hidden])) {
   height: auto;
   min-height: calc(100dvh - 64px);
   overflow: visible;
   background: transparent;
-  padding: 32px 24px 48px;
+  padding: 24px 24px 40px;
 }
+
 section.lecture-catalog {
   width: 100%;
-  max-width: 1320px;
+  max-width: 1280px;
   margin: 0 auto;
   padding: 0;
   overflow: visible;
   color: #17243b;
 }
+
 .lecture-catalog[hidden] {
   display: none;
 }
+
 .catalog-eyebrow {
   display: block;
   font-size: 11px;
@@ -27,24 +40,21 @@ section.lecture-catalog {
   font-weight: 700;
   letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: #64748b;
+  color: #53647b;
 }
+
 .lecture-catalog .catalog-heading {
-  gap: 20px;
-  margin-bottom: 26px;
+  gap: 12px;
+  margin-bottom: 18px;
 }
+
 .catalog-heading h2 {
-  margin: 6px 0 0;
+  margin: 3px 0 0;
   font-size: 28px;
   letter-spacing: -0.025em;
   line-height: 1.25;
 }
-.catalog-heading p {
-  margin: 8px 0 0;
-  font-size: 14px;
-  color: #64748b;
-  line-height: 1.6;
-}
+
 .lecture-catalog .btn,
 .lecture-form-dialog .btn {
   min-height: 40px;
@@ -58,62 +68,79 @@ section.lecture-catalog {
   line-height: 1.4;
   font-weight: 600;
   box-shadow: none;
-  transition:
-    background 0.15s,
-    border-color 0.15s;
 }
-.lecture-catalog .btn:hover:not(:disabled),
-.lecture-form-dialog .btn:hover:not(:disabled) {
-  background: #f8fafc;
-  border-color: #b7c3d6;
-}
+
 .lecture-catalog .btn.primary,
 .lecture-form-dialog .btn.primary {
   background: #4f46e5;
   color: #fff;
   border-color: #4f46e5;
+  box-shadow: none;
 }
-.lecture-catalog .btn.primary:hover:not(:disabled),
-.lecture-form-dialog .btn.primary:hover:not(:disabled) {
+
+.lecture-catalog .btn:hover:where(:enabled),
+.lecture-form-dialog .btn:hover:where(:enabled) {
+  background: #f8fafc;
+  border-color: #b7c3d6;
+}
+
+.lecture-catalog .btn.primary:where(:hover:enabled),
+.lecture-form-dialog .btn.primary:where(:hover:enabled) {
   background: #4338ca;
   border-color: #4338ca;
 }
+
 .lecture-catalog .btn:disabled,
 .lecture-form-dialog .btn:disabled {
-  opacity: 0.5;
+  opacity: 1;
+  color: #5c6e86;
+  border-color: #e2e8f0;
+  background: #f8fafc;
   cursor: not-allowed;
 }
+
 .lecture-catalog .catalog-filters {
   display: grid;
   grid-template-columns: minmax(240px, 1.7fr) minmax(160px, 1fr) minmax(155px, 0.8fr) minmax(
       170px,
       1fr
     );
-  gap: 16px;
-  padding: 22px 24px;
-  margin: 0 0 22px;
+  gap: 12px;
+  padding: 14px 18px;
+  margin: 0 0 16px;
   background: #fff;
   border: 1px solid #e2e8f0;
-  border-radius: 16px;
+  border-radius: 14px;
   box-shadow: 0 4px 18px #17243b03;
   align-items: end;
 }
+
+.lecture-catalog .catalog-filter-toggle,
+.catalog-applied {
+  display: none;
+}
+
+.catalog-extra-filters {
+  display: contents;
+}
+
 .lecture-catalog .catalog-filters label,
 .lecture-form-dialog .form-group {
   min-width: 0;
-  gap: 7px;
+  gap: 6px;
   color: #475569;
   font-size: 13px;
   font-weight: 600;
 }
+
 .lecture-catalog .catalog-filters input,
 .lecture-catalog .catalog-filters select,
 .lecture-form-dialog .form-input {
   width: 100%;
   min-width: 0;
-  min-height: 44px;
-  padding: 10px 12px;
-  border: 1px solid #dce3ed;
+  min-height: 40px;
+  padding: 8px 11px;
+  border: 1px solid #cbd5e1;
   border-radius: 9px;
   color: #17243b;
   background: #fff;
@@ -123,92 +150,121 @@ section.lecture-catalog {
   line-height: 1.4;
   color-scheme: light;
 }
+
 .lecture-catalog input::placeholder,
 .lecture-form-dialog input::placeholder {
-  color: #8994a6;
+  color: #586981;
+  opacity: 1;
 }
-.lecture-catalog :is(input, select, button):focus-visible,
-.lecture-form-dialog :is(input, select, button, summary):focus-visible {
-  outline: 3px solid #c7d2fe;
+
+:is(.lecture-catalog, .lecture-form-dialog) :is(input, select):focus-within,
+.lecture-catalog button:focus-visible,
+.lecture-form-dialog :is(button, summary, [tabindex]):focus-visible {
+  outline: 2px solid #4f46e5;
   outline-offset: 2px;
 }
+
+.lecture-catalog :is(input, select, button) {
+  scroll-margin-block: 72px 8px;
+}
+
 .catalog-result-count {
   font-size: 12px;
-  color: #64748b;
-  margin: 0 0 12px;
+  color: #53647b;
+  margin: 0 0 10px;
 }
+
 .lecture-catalog .catalog-grid {
-  gap: 18px;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 370px), 1fr));
+  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 328px), 1fr));
 }
+
 .lecture-catalog .catalog-grid article {
   display: flex;
   flex-direction: column;
-  padding: 22px;
+  min-width: 0;
+  padding: 16px 18px;
   border: 1px solid #e2e8f0;
-  border-radius: 16px;
+  border-radius: 14px;
   box-shadow: 0 4px 18px #17243b03;
 }
+
 .lecture-catalog .catalog-grid article > header {
-  align-items: flex-start;
-  gap: 12px;
+  gap: 6px 8px;
 }
+
 .lecture-catalog .catalog-grid h3 {
-  font-size: 18px;
-  line-height: 1.45;
+  font-size: 17px;
+  line-height: 1.35;
   letter-spacing: -0.02em;
-  flex: 1;
+  flex-basis: 100%;
   min-width: 0;
 }
+
 .lecture-catalog .catalog-status {
   font-size: 11px;
   font-weight: 600;
-  padding: 5px 9px;
+  padding: 4px 8px;
+  white-space: nowrap;
   border-radius: 20px;
   line-height: 1.4;
 }
+
 .lecture-catalog .catalog-grid time {
-  margin-top: 12px;
-  font-size: 14px;
+  margin-top: 0;
+  font-size: 13px;
   font-weight: 500;
   color: #475569;
 }
+
 .lecture-catalog .catalog-grid dl {
   font-size: 13px;
-  line-height: 1.6;
-  gap: 8px 16px;
-  margin: 20px 0 24px;
+  line-height: 1.45;
+  gap: 5px 14px;
+  margin: 14px 0;
 }
+
 .lecture-catalog .catalog-grid dt {
-  color: #64748b;
+  color: #53647b;
 }
+
 .lecture-catalog .catalog-grid dd {
   color: #334155;
   min-width: 0;
 }
+
 .lecture-catalog .catalog-grid footer {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   margin-top: auto;
-  padding-top: 16px;
+  padding-top: 12px;
   border-top: 1px solid #eef2f6;
-  gap: 8px;
+  gap: 7px;
 }
+
+.lecture-catalog .catalog-grid footer .btn {
+  padding-inline: 6px;
+  white-space: nowrap;
+}
+
 .lecture-catalog .catalog-open {
   color: #4338ca;
   background: #eef2ff;
   border-color: #e0e7ff;
 }
-.lecture-catalog .btn.lecture-delete {
+
+.lecture-catalog .btn.lecture-delete:not(:disabled) {
   color: #b91c1c;
   border-color: transparent;
 }
+
 .lecture-catalog .lecture-delete-reason {
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.5;
-  color: #64748b;
-  margin: 12px 0 0;
+  color: #53647b;
+  margin: 0 0 12px;
 }
+
 .lecture-catalog .catalog-empty {
   margin: 0;
   padding: 64px 24px;
@@ -219,7 +275,10 @@ section.lecture-catalog {
   color: #64748b;
   font-size: 14px;
 }
+
 .modal-content.lecture-form-dialog {
+  --form-gutter: 24px;
+
   width: 760px;
   max-width: calc(100% - 32px);
   max-height: calc(100dvh - 48px);
@@ -228,21 +287,26 @@ section.lecture-catalog {
   color: #17243b;
   font-family: inherit;
 }
+
 .lecture-form-dialog::backdrop {
   background: #0f172a73;
   backdrop-filter: blur(3px);
 }
+
 .lecture-form-dialog > .modal-header {
   flex-shrink: 0;
-  padding: 24px 28px 20px;
+  padding: 16px var(--form-gutter);
+  gap: 8px;
   border-color: #e9edf4;
 }
-.lecture-form-dialog h3 {
-  margin: 5px 0 0;
-  font-size: 24px;
+
+.lecture-form-dialog .modal-header h3 {
+  margin: 3px 0 0;
+  font-size: 22px;
   letter-spacing: -0.025em;
   line-height: 1.3;
 }
+
 .lecture-form-dialog .modal-close {
   display: grid;
   place-items: center;
@@ -255,71 +319,124 @@ section.lecture-catalog {
   background: #fff;
   flex-shrink: 0;
 }
+
 .lecture-form-dialog > form {
-  padding: 24px 28px 0;
+  display: flex;
+  flex-direction: column;
   min-height: 0;
 }
-.lecture-form-dialog .lecture-form-fields {
-  gap: 18px;
+
+.lecture-form-dialog .modal-body {
+  min-height: 0;
+  padding: 18px var(--form-gutter);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 10px;
+  overflow-wrap: anywhere;
 }
+
+.lecture-form-dialog .form-input[aria-invalid] {
+  border-color: #b91c1c;
+}
+
+.lecture-form-dialog .lecture-draft-review {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  background: #f8faff;
+  border: 1px solid #e0e7ff;
+  border-radius: 10px;
+  margin-bottom: 16px;
+  padding: 12px;
+}
+
+.lecture-draft-review p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.lecture-form-dialog .lecture-draft-review .btn:first-of-type {
+  color: #4338ca;
+  border-color: #c7d2fe;
+}
+
+.lecture-form-dialog .lecture-form-fields {
+  gap: 14px;
+}
+
 .lecture-form-section-title {
-  padding: 0 0 18px;
+  padding: 0 0 14px;
   font-size: 15px;
   font-weight: 700;
 }
+
 .lecture-form-dialog .lecture-form-audience {
-  margin-top: 6px;
-  padding-top: 24px;
+  min-width: 0;
+  margin-top: 2px;
+  padding-top: 16px;
   border-top: 1px solid #e9edf4;
 }
+
 .lecture-form-dialog .lecture-form-audience h4 {
   margin: 0;
   font-size: 15px;
 }
-.lecture-form-dialog .lecture-form-audience > p:not(.lecture-selection-summary) {
+
+.lecture-form-dialog .lecture-form-audience > p:where(:not(.lecture-selection-summary)) {
   font-size: 13px;
   line-height: 1.6;
-  color: #64748b;
-  margin: 6px 0 18px;
+  color: #53647b;
+  margin: 5px 0 12px;
 }
-.lecture-form-dialog .lecture-form-departments {
-  margin-top: 12px;
-  max-height: 250px;
+
+.lecture-form-dialog .lecture-form-departments,
+.lecture-form-dialog .lecture-form-group-options {
+  max-height: none;
+  overflow: visible;
 }
+
 .lecture-form-dialog .lecture-form-department {
   padding: 0;
   border-color: #e2e8f0;
   border-radius: 10px;
   margin-bottom: 8px;
 }
+
 .lecture-form-dialog .lecture-form-department summary {
-  padding: 13px 14px;
+  padding: 11px 12px;
   font-size: 13px;
   font-weight: 500;
   line-height: 1.6;
 }
+
 .lecture-form-dialog .lecture-form-department[open] {
   background: #f8faff;
   border-color: #c7d2fe;
 }
+
 .lecture-form-dialog .lecture-form-group-options {
   margin: 0 12px 12px;
 }
+
 .lecture-form-dialog .selection-option {
   padding: 8px;
   font-size: 13px;
   line-height: 1.5;
   border-radius: 6px;
 }
+
 .lecture-form-dialog .selection-option:hover {
   background: #eef2ff;
 }
+
 .lecture-form-dialog input[type='checkbox'] {
   accent-color: #4f46e5;
   width: 16px;
   height: 16px;
   flex-shrink: 0;
 }
+
 .lecture-form-dialog .lecture-selection-summary {
   padding: 12px 14px;
   background: #eef2ff;
@@ -328,66 +445,234 @@ section.lecture-catalog {
   color: #4338ca;
   margin: 12px 0 0;
 }
-.lecture-form-dialog form > p {
-  font-size: 12px;
+
+.lecture-form-dialog .modal-body > p {
+  font-size: 13px;
   line-height: 1.6;
+  margin: 0 0 12px;
 }
+
+.lecture-form-dialog .modal-body > p:last-child {
+  margin: 10px 0 0;
+}
+
 .lecture-form-dialog .modal-actions {
-  position: sticky;
-  bottom: 0;
-  background: #fff;
-  margin: 24px -28px 0;
-  padding: 16px 28px;
+  flex-shrink: 0;
+  padding: 14px var(--form-gutter);
   border-top: 1px solid #e9edf4;
-  z-index: 1;
 }
+
+.lecture-form-dialog .lecture-form-reset {
+  margin-right: auto;
+}
+
 .lecture-form-dialog .lecture-form-error {
-  padding: 12px;
+  flex-shrink: 0;
+  max-height: 22dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.45;
+  padding: 9px 12px;
+  margin: 8px var(--form-gutter) 10px;
   border-radius: 8px;
   background: #fff1f2;
 }
-@media (max-width: 1000px) {
+
+@media (width <= 1000px) {
   .lecture-catalog .catalog-filters {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
-@media (max-width: 600px) {
+
+@media (width <= 720px) {
   .lecture-page:has(> .lecture-catalog:not([hidden])) {
-    padding: 24px 16px 32px;
+    padding: 16px 12px 32px;
   }
+
   .catalog-heading h2 {
-    font-size: 24px;
+    font-size: 23px;
   }
+
   .lecture-catalog .catalog-heading {
-    align-items: flex-start;
+    margin-bottom: 12px;
+    gap: 8px;
   }
+
   .lecture-catalog .catalog-filters {
-    grid-template-columns: 1fr;
-    padding: 18px;
-    gap: 14px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 10px 12px 12px;
+    gap: 8px;
+    margin-bottom: 12px;
   }
+
+  .lecture-catalog .catalog-filters .catalog-search {
+    display: contents;
+  }
+
+  .catalog-search span {
+    align-self: center;
+  }
+
+  .catalog-search input {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .lecture-catalog .catalog-filter-toggle {
+    display: inline-flex;
+    gap: 6px;
+    min-height: 32px;
+    padding: 5px 10px;
+    color: #4338ca;
+    border-color: #e0e7ff;
+    background: #eef2ff;
+  }
+
+  .catalog-filter-toggle span {
+    padding: 0 5px;
+    border-radius: 10px;
+    background: #4f46e5;
+    color: #fff;
+    font-size: 12px;
+  }
+
+  .catalog-filter-toggle::after {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border: solid currentcolor;
+    border-width: 0 1.5px 1.5px 0;
+    transform: translateY(-2px) rotate(45deg);
+  }
+
+  .catalog-filter-toggle[aria-expanded='true']::after {
+    transform: translateY(2px) rotate(225deg);
+  }
+
+  .lecture-catalog .catalog-filter-toggle[aria-expanded='true'] {
+    border-color: #4f46e5;
+  }
+
+  .catalog-extra-filters {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+    grid-column: 1 / -1;
+    gap: 10px;
+  }
+
+  .catalog-filter-toggle[aria-expanded='false'] + .catalog-extra-filters {
+    display: none;
+  }
+
+  .catalog-applied {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .catalog-applied button {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 100%;
+    min-height: 32px;
+    border: 0;
+    border-radius: 8px;
+    padding: 4px 10px;
+    font: inherit;
+    font-size: 13px;
+    color: #3730a3;
+    background: #eef2ff;
+    cursor: pointer;
+  }
+
+  .catalog-applied button span:first-child {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .lecture-catalog .catalog-grid article {
-    padding: 18px;
+    padding: 14px;
   }
-  .lecture-form-dialog {
+}
+
+@media (width <= 600px), (height <= 500px) {
+  .modal-content.lecture-form-dialog {
+    --form-gutter: 16px;
+
     max-width: calc(100% - 16px);
     max-height: calc(100dvh - 16px);
     border-radius: 14px;
   }
+
   .lecture-form-dialog > .modal-header {
-    padding: 18px;
+    padding-block: 12px;
   }
-  .lecture-form-dialog h3 {
-    font-size: 21px;
+
+  .lecture-form-dialog .modal-header h3 {
+    font-size: 19px;
   }
-  .lecture-form-dialog > form {
-    padding: 18px 18px 0;
+
+  .lecture-form-dialog .modal-body {
+    padding-block: 14px;
   }
-  .lecture-form-dialog .lecture-form-fields {
-    grid-template-columns: 1fr;
-  }
+
   .lecture-form-dialog .modal-actions {
-    margin: 20px -18px 0;
-    padding: 14px 18px;
+    padding-block: 10px;
+  }
+}
+
+@media (width <= 600px) {
+  .lecture-form-dialog .lecture-form-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (width <= 500px) {
+  .lecture-catalog .catalog-eyebrow {
+    display: none;
+  }
+
+  .lecture-catalog .catalog-heading .btn {
+    padding-inline: 10px;
+  }
+
+  .lecture-form-dialog .modal-actions {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 6px;
+  }
+
+  .lecture-form-dialog .modal-actions .btn {
+    padding-inline: 8px;
+  }
+
+  .lecture-form-dialog .lecture-form-reset {
+    margin-right: 0;
+    grid-column: 1 / -1;
+  }
+}
+
+@media (height <= 500px) {
+  .lecture-form-dialog .catalog-eyebrow {
+    display: none;
+  }
+
+  .lecture-form-dialog .modal-header h3 {
+    margin: 0;
+    font-size: 17px;
+  }
+
+  .lecture-form-dialog > .modal-header,
+  .lecture-form-dialog .modal-actions {
+    padding-block: 6px;
+  }
+
+  .lecture-form-dialog .lecture-form-error {
+    padding: 6px 8px;
+    margin-block: 6px;
   }
 }

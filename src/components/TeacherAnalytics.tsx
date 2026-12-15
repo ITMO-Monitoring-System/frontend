@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { getTeacherReport, getTeacherSubjects } from '../services/api';
 import { apiError } from '../utils/apiError';
 import { downloadCsv, downloadWorkbook, type ExportCell } from '../utils/reportExport';
@@ -41,6 +41,21 @@ const views: { id: View; label: string }[] = [
   { id: 'details', label: 'Отметки и отсутствующие' },
 ];
 
+function ReportRow({ headings, cells }: { headings: string[]; cells: ReactNode[] }) {
+  return (
+    <tr>
+      {headings.map((heading, index) => (
+        <td key={heading}>
+          <span className="report-cell-label" aria-hidden="true">
+            {heading}
+          </span>
+          <div>{cells[index]}</div>
+        </td>
+      ))}
+    </tr>
+  );
+}
+
 export default function TeacherAnalytics() {
   const [subjects, setSubjects] = useState<{ id: number; name: string }[]>([]);
   const [subjectsLoading, setSubjectsLoading] = useState(true);
@@ -60,8 +75,15 @@ export default function TeacherAnalytics() {
   const [view, setView] = useState<View>('lectures');
   const [statusFilter, setStatusFilter] = useState('');
   const [page, setPage] = useState(1);
+  const table = useRef<HTMLTableElement>(null);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState('');
+  const exportPanel = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (exportError) exportPanel.current?.scrollIntoView({ block: 'nearest' });
+  }, [exportError]);
+
   const requestKey = `${subjectId}:${dateFrom}:${dateTo}:${config.gapSeconds}:${refresh}`;
   const report = result?.key === requestKey ? result.report : null;
 
@@ -188,12 +210,29 @@ export default function TeacherAnalytics() {
       scoped.items.filter((row) => !statusFilter || attendanceStatus(row, config) === statusFilter),
     [scoped, statusFilter, config]
   );
+  const headings =
+    view === 'details'
+      ? ['Дата / лекция', 'Студент / ИСУ', 'Группа', 'Присутствие', 'Статус']
+      : [
+          views.find((v) => v.id === view)!.label,
+          'Лекций',
+          'Присутствовали',
+          'Нет отметок',
+          'Посещаемость',
+          'Среднее присутствие',
+        ];
   const count = view === 'details' ? detailRows.length : buckets.length;
   const maxPage = Math.max(1, Math.ceil(count / 50));
   const visiblePage = Math.min(page, maxPage);
   const sliceStart = (visiblePage - 1) * 50;
   const lectureById = new Map(scoped.lectures.map((l) => [l.lecture_id, l]));
   const subjectName = subjects.find((s) => s.id === Number(subjectId))?.name || subjectId;
+
+  const changePage = (next: number) => {
+    setPage(next);
+    table.current?.focus({ preventScroll: true });
+    table.current?.scrollIntoView({ block: 'start' });
+  };
 
   const applyConfig = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -249,7 +288,9 @@ export default function TeacherAnalytics() {
           r.isu,
           studentName(r),
           attendanceStatus(r, config) === 'observed' ? '' : r.present_seconds,
-          attendanceStatus(r, config) === 'observed' ? '' : Number(attendancePercent(r, config).toFixed(1)),
+          attendanceStatus(r, config) === 'observed'
+            ? ''
+            : Number(attendancePercent(r, config).toFixed(1)),
           r.detection_count,
           statusLabels[attendanceStatus(r, config)],
         ]),
@@ -424,9 +465,9 @@ export default function TeacherAnalytics() {
             </button>
           </form>
           <p className="report-hint">
-            Время — сумма интервалов между соседними отметками. Разрывы длиннее выбранного значения не
-            учитываются. Длительность применяется ко всем лекциям отчёта, поскольку фактическое время
-            окончания не сохраняется.
+            Время — сумма интервалов между соседними отметками. Разрывы длиннее выбранного значения
+            не учитываются. Длительность применяется ко всем лекциям отчёта, поскольку фактическое
+            время окончания не сохраняется.
           </p>
           {configError && (
             <p className="report-error" role="alert">
@@ -508,6 +549,37 @@ export default function TeacherAnalytics() {
                 </select>
               </label>
             </div>
+            <section className="report-download-card" aria-label="Экспорт отчёта">
+              <div>
+                <h4>Экспорт отчёта</h4>
+                <p className="report-hint">
+                  Все записи выборки без учёта страницы и фильтра статуса.
+                </p>
+              </div>
+              <div className="report-export-panel" ref={exportPanel}>
+                <div className="report-export">
+                  <button
+                    className="report-btn"
+                    disabled={exporting || !scoped.items.length}
+                    onClick={() => void exportReport('csv')}
+                  >
+                    CSV
+                  </button>
+                  <button
+                    className="report-btn"
+                    disabled={exporting || !scoped.items.length}
+                    onClick={() => void exportReport('xlsx')}
+                  >
+                    {exporting ? 'Экспорт…' : 'Excel'}
+                  </button>
+                </div>
+                {exportError && (
+                  <p className="report-error" role="alert">
+                    {exportError}
+                  </p>
+                )}
+              </div>
+            </section>
           </section>
           <h3 className="report-section-title">Сводка за период</h3>
           <div className="report-metrics">
@@ -588,11 +660,6 @@ export default function TeacherAnalytics() {
             </div>
           </div>
 
-          {exportError && (
-            <p className="report-error" role="alert">
-              {exportError}
-            </p>
-          )}
           {view === 'details' && (
             <label className="report-status-filter">
               Статус
@@ -620,75 +687,75 @@ export default function TeacherAnalytics() {
             </p>
           ) : (
             <div className="report-table-scroll">
-              <table className="report-table">
+              <table
+                className="report-table"
+                data-view={view}
+                ref={table}
+                tabIndex={-1}
+                aria-label={`Детализация посещаемости, страница ${visiblePage} из ${maxPage}`}
+              >
                 <thead>
-                  {view === 'details' ? (
-                    <tr>
-                      <th>Дата / лекция</th>
-                      <th>Студент / ИСУ</th>
-                      <th>Группа</th>
-                      <th>Присутствие</th>
-                      <th>Статус</th>
-                    </tr>
-                  ) : (
-                    <tr>
-                      <th>{views.find((v) => v.id === view)?.label}</th>
-                      <th>Лекций</th>
-                      <th>Присутствовали</th>
-                      <th>Нет отметок</th>
-                      <th>Посещаемость</th>
-                      <th>Среднее присутствие</th>
-                    </tr>
-                  )}
+                  <tr>
+                    {headings.map((heading) => (
+                      <th key={heading} scope="col">
+                        {heading}
+                      </th>
+                    ))}
+                  </tr>
                 </thead>
                 <tbody>
                   {view === 'details'
-                    ? detailRows.slice(sliceStart, sliceStart + 50).map((row) => (
-                        <tr key={rowKey(row)}>
-                          <td>
-                            {dateLabel(lectureById.get(row.lecture_id)!.date)}
-                            <small>№{row.lecture_id}</small>
-                          </td>
-                          <td>
-                            {studentName(row)}
-                            <small>{row.isu}</small>
-                          </td>
-                          <td>{row.group_code}</td>
-                          <td>
-                            {attendanceStatus(row, config) === 'observed'
-                              ? '—'
-                              : `${Math.floor(row.present_seconds / 60)} мин · ${attendancePercent(row, config).toFixed(1)}%`}
-                            <small>Наблюдений: {row.detection_count}</small>
-                          </td>
-                          <td>
-                            <span className={`report-status ${attendanceStatus(row, config)}`}>
-                              {statusLabels[attendanceStatus(row, config)]}
-                            </span>
-                          </td>
-                        </tr>
-                      ))
+                    ? detailRows.slice(sliceStart, sliceStart + 50).map((row) => {
+                        const status = attendanceStatus(row, config);
+                        return (
+                          <ReportRow
+                            key={rowKey(row)}
+                            headings={headings}
+                            cells={[
+                              <>
+                                {dateLabel(lectureById.get(row.lecture_id)!.date)}
+                                <small>№{row.lecture_id}</small>
+                              </>,
+                              <>
+                                {studentName(row)}
+                                <small>{row.isu}</small>
+                              </>,
+                              row.group_code,
+                              <>
+                                {status === 'observed'
+                                  ? '—'
+                                  : `${Math.floor(row.present_seconds / 60)} мин · ${attendancePercent(row, config).toFixed(1)}%`}
+                                <small>Наблюдений: {row.detection_count}</small>
+                              </>,
+                              <span className={`report-status ${status}`}>
+                                {statusLabels[status]}
+                              </span>,
+                            ]}
+                          />
+                        );
+                      })
                     : buckets.slice(sliceStart, sliceStart + 50).map((bucket) => {
                         const s = summarizeAttendance(bucket.rows, config);
                         return (
-                          <tr key={bucket.key}>
-                            <td>
-                              {view === 'lectures' ? (
+                          <ReportRow
+                            key={bucket.key}
+                            headings={headings}
+                            cells={[
+                              view === 'lectures' ? (
                                 <>
                                   {dateLabel(bucket.label)}
                                   <small>№{bucket.key}</small>
                                 </>
                               ) : (
                                 bucket.label
-                              )}
-                            </td>
-                            <td>{bucket.lectureCount}</td>
-                            <td>
-                              {s.present} / {s.total}
-                            </td>
-                            <td>{s.absent}</td>
-                            <td>{percentLabel(s.attendance, s.total)}</td>
-                            <td>{percentLabel(s.averagePresence, s.total)}</td>
-                          </tr>
+                              ),
+                              bucket.lectureCount,
+                              `${s.present} / ${s.total}`,
+                              s.absent,
+                              percentLabel(s.attendance, s.total),
+                              percentLabel(s.averagePresence, s.total),
+                            ]}
+                          />
                         );
                       })}
                 </tbody>
@@ -701,7 +768,7 @@ export default function TeacherAnalytics() {
               <button
                 className="report-btn"
                 disabled={visiblePage <= 1}
-                onClick={() => setPage(visiblePage - 1)}
+                onClick={() => changePage(visiblePage - 1)}
               >
                 Назад
               </button>
@@ -711,37 +778,12 @@ export default function TeacherAnalytics() {
               <button
                 className="report-btn"
                 disabled={visiblePage >= maxPage}
-                onClick={() => setPage(visiblePage + 1)}
+                onClick={() => changePage(visiblePage + 1)}
               >
                 Далее
               </button>
             </div>
           )}
-          <section className="report-download-card" aria-label="Экспорт отчёта">
-            <div>
-              <h3>Экспорт отчёта</h3>
-              <p className="report-hint">
-                Экспорт включает все строки выбранных лекций, групп и студентов, независимо от страницы
-                и фильтра статуса.
-              </p>
-            </div>
-            <div className="report-export">
-              <button
-                className="report-btn"
-                disabled={exporting || !scoped.items.length}
-                onClick={() => void exportReport('csv')}
-              >
-                CSV
-              </button>
-              <button
-                className="report-btn"
-                disabled={exporting || !scoped.items.length}
-                onClick={() => void exportReport('xlsx')}
-              >
-                {exporting ? 'Экспорт…' : 'Excel'}
-              </button>
-            </div>
-          </section>
         </>
       )}
     </div>
