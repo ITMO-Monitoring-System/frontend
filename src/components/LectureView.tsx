@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState, useContext, useCallback } from 'react'
 import { AuthContext } from '../contexts/AuthContext'
-import { lectureStatus, type Detection, type Lecture } from '../types'
+import type { Detection, Lecture } from '../types'
 import { exportAttendanceToXlsx, exportSessionsToXlsx } from '../utils/exportXlsx'
 import './lecture.css'
+import LectureWorkspace, { LectureAttendanceItem, LectureVideoPlaceholder } from './LectureWorkspace'
 import axios from 'axios'
 import { AuthTokenStorage } from '../services/authToken'
 import TeacherLectureList from './TeacherLectureList'
 import LectureForm from './LectureForm'
 import { waitForLectureStatus } from '../utils/lectureStatusSync'
-import TeacherAnalytics from './TeacherAnalytics'
+import TeacherAnalyticsDialog from './TeacherAnalyticsDialog'
 import CameraSender from './CameraSender'
 import type { CameraSenderHandle, CameraShift, FaceTrack } from './CameraSender'
 import type { CameraFrameResult, CameraStreamState } from '../services/cameraStream'
@@ -1124,36 +1125,15 @@ export default function LectureView() {
           void startSession(lecture.id)
         }}
       />
-      <div className="lecture-main-container" hidden={catalogOpen}>
-        <div className="lecture-left">
-          <div className="lecture-top-row">
-            <div className="lecture-selector">
-              <button
-                className="btn"
-                onClick={() => {
-                  setCatalogOpen(true)
-                  void loadTeacherLectures()
-                }}
-              >
-                К списку лекций
-              </button>
-              {selected && (
-                <div>
-                  <h2>{selected.subject_name}</h2>
-                  <p>
-                    {new Date(selected.date).toLocaleString('ru-RU')} · {syncingLectureId === selected.id ? 'Обновляем статус…' : lectureStatus[selected.status]}
-                  </p>
-                  <p>Направления: {selected.department_codes.join(', ') || '—'}</p>
-                  <p>Группы: {selected.group_ids.join(', ') || '—'}</p>
-                  <p>Длительность: {selected.duration_minutes ?? 90} мин</p>
-                  {selected.room && <p>Аудитория: {selected.room}</p>}
-                  {selected.camera && <p>Камера: {selected.camera}</p>}
-                </div>
-              )}
-            </div>
-
-            <div className="lecture-controls">
-              <CameraSender
+      <LectureWorkspace
+        hidden={catalogOpen}
+        lecture={selected}
+        syncing={syncingLectureId === selected?.id}
+        onBack={() => {
+          setCatalogOpen(true)
+          void loadTeacherLectures()
+        }}
+        camera={<CameraSender
                 ref={cameraSenderRef}
                 getLectureId={getLectureId}
                 getRunId={getRunId}
@@ -1165,10 +1145,8 @@ export default function LectureView() {
                 onDeviceSelect={() => setCameraOverrideFor(selected?.id ?? null)}
                 showControls={false}
                 disabled={status === 'starting' || status === 'stopping'}
-              />
-
-              <div className="lecture-actions unified">
-                {status !== 'running' && activeLectureId === null ? (
+              />}
+        actions={<>{status !== 'running' && activeLectureId === null ? (
                   <button
                     className="btn primary"
                     onClick={() => startSession()}
@@ -1184,17 +1162,16 @@ export default function LectureView() {
                 {status === 'error' && activeLectureId !== null && !stopError && (
                   <button className="btn primary" onClick={retryVideo}>Подключить видео повторно</button>
                 )}
+
+                <div className="lecture-status">Статус: <strong>{({ idle: 'Ожидание', starting: 'Подключение', running: 'Идёт', stopping: 'Остановка', finalizing: 'Завершается', error: 'Ошибка', stopped: 'Остановлена', interrupted: 'Прервана' })[status]}</strong></div>
+                {(stopError || archiveWarning) && <p role="alert">{stopError || archiveWarning}</p>}</>}
+        reports={<>
                 <button className="btn" onClick={exportCurrentSession} disabled={exportBlocked}>Скачать .csv (сессия)</button>
                 <button className="btn" onClick={exportByLectures} disabled={exportBlocked}>Скачать .csv (по лекциям)</button>
                 <button className="btn" onClick={() => setShowAnalyticsModal(true)}>Аналитика</button>
-                <div className="lecture-status">Статус: <strong>{status === 'finalizing' ? 'Завершается' : status === 'interrupted' ? 'Прервана' : status}</strong></div>
-                {(stopError || archiveWarning) && <p role="alert">{stopError || archiveWarning}</p>}
-              </div>
-            </div>
-          </div>
-
-          <div className="video-frame large">
-            <video
+        </>}
+        video={<>
+          <video
               ref={videoRef}
               className="video-img"
               autoPlay
@@ -1204,46 +1181,24 @@ export default function LectureView() {
             />
             <canvas ref={canvasRef} className="video-canvas" />
             {!hasFrame && status !== 'running' && (
-              <div className="video-placeholder">Нет видео — нажмите «Начать лекцию»</div>
+              <LectureVideoPlaceholder />
             )}
-          </div>
-        </div>
-
-        <aside className="detected-panel">
-          <div className="detected-header">
-            <h3>Распознанные за запуск <span className="badge">{Object.keys(attendance).length}</span></h3>
-            <button className="btn ghost" onClick={() => { setAttendance({}); setDetections([]) }}>Очистить</button>
-          </div>
-
-          <div className="detected-list">
-            {Object.values(attendance).length === 0 ? (
-              <div className="muted">Пока никого не обнаружено</div>
+        </>}
+        attendance={Object.values(attendance).length === 0 ? (
+              <div className="workspace-attendance-empty"><strong>Пока никого не обнаружено</strong><span>Распознанные студенты появятся здесь после запуска лекции.</span></div>
             ) : (
               Object.values(attendance).map(a => {
                 const lastSeen = a.history.times[a.history.times.length - 1]
                 const label = presenceLabel(lastSeen, lastFrameReceivedAt, eventsConnected, now)
-                return (
-                  <div className="detected-item" key={a.isu}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                      <div>
-                        <div style={{ fontWeight: 700 }}>{a.name ?? a.isu}</div>
-                        <div style={{ color: '#6b7280' }}>{a.patronymic ? `${a.patronymic}` : ''}</div>
-                        <div style={{ color: '#374151', marginTop: 6 }}>ISU: {a.isu}</div>
-                        <div style={{ color: '#374151', marginTop: 6 }}>Группа: {a.group ?? '—'}</div>
-                      </div>
-                      <div style={{ textAlign: 'right' }}>
-                        <div style={{ fontWeight: 700 }}>{a.history.times.length === 1 ? 'Недостаточно наблюдений' : fmtMs(a.history.totalMs)}</div>
-                        <div style={{ color: '#6b7280', fontSize: 12 }}>{label}</div>
-                        <div style={{ color: '#9ca3af', fontSize: 12, marginTop: 6 }}>Последнее появление: {new Date(lastSeen).toLocaleTimeString()}</div>
-                      </div>
-                    </div>
-                  </div>
-                )
+                return <LectureAttendanceItem key={a.isu} name={a.name ?? a.isu}
+                  patronymic={a.patronymic} isu={a.isu} group={a.group}
+                  duration={a.history.times.length === 1 ? 'Недостаточно наблюдений' : fmtMs(a.history.totalMs)}
+                  presence={label} lastSeen={new Date(lastSeen).toLocaleTimeString()} />
               })
             )}
-          </div>
-        </aside>
-      </div>
+        attendanceCount={Object.keys(attendance).length}
+        onClear={() => { setAttendance({}); setDetections([]) }}
+      />
 
       {form && teacherIsu && (
         <LectureForm
@@ -1258,19 +1213,8 @@ export default function LectureView() {
         />
       )}
 
-      {showAnalyticsModal && (
-        <div className="modal-overlay">
-          <div className="modal-content analytics-modal">
-            <div className="modal-header">
-              <h3>Аналитика посещаемости</h3>
-              <button className="modal-close" onClick={() => setShowAnalyticsModal(false)}>×</button>
-            </div>
-            <div className="modal-body analytics-modal-body">
-              <TeacherAnalytics />
-            </div>
-          </div>
-        </div>
-      )}
+      {showAnalyticsModal && <TeacherAnalyticsDialog onClose={() => setShowAnalyticsModal(false)} />}
+
     </div>
   )
 }

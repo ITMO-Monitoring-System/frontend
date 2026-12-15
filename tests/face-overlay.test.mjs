@@ -73,6 +73,21 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
     './CameraSender': { default: 'CameraSender', __esModule: true },
     ...extraModules,
   }
+  // Render the actual stateless workspace too, so refs and actions passed through
+  // its slots remain visible to the deterministic camera/canvas test host.
+  const workspaceExports = {}
+  const workspaceSource = readFileSync(new URL('../src/components/LectureWorkspace.tsx', import.meta.url), 'utf8')
+  const workspaceCompiled = ts.transpileModule(workspaceSource, { compilerOptions: {
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
+    jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true,
+  } }).outputText
+  vm.runInNewContext(workspaceCompiled, {
+    exports: workspaceExports, require: name => modules[name] ?? {}, Date,
+  })
+  modules['./LectureWorkspace'] = workspaceExports
+  const presentationComponents = new Set([
+    workspaceExports.default, workspaceExports.LectureAttendanceItem, workspaceExports.LectureVideoPlaceholder,
+  ])
   const source = readFileSync(new URL(file, import.meta.url), 'utf8').replaceAll('import.meta.env', '({})')
   const compiled = ts.transpileModule(source, { compilerOptions: {
     target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
@@ -91,6 +106,7 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
   function visit(node) {
     if (!node || typeof node !== 'object') return
     if (Array.isArray(node)) { node.forEach(visit); return }
+    if (presentationComponents.has(node.type)) { visit(node.type(node.props)); return }
     nodes.push(node)
     if (node.type === 'video' && node.props.ref) node.props.ref.current = video
     if (node.type === 'canvas' && node.props.ref) node.props.ref.current = canvas

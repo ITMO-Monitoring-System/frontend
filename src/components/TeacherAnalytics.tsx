@@ -303,135 +303,138 @@ export default function TeacherAnalytics() {
 
   return (
     <div className="teacher-report">
-      <div className="report-filters">
-        <label>
-          Предмет
-          <select
-            value={subjectId}
-            disabled={subjectsLoading}
-            onChange={(e) => {
-              setSubjectId(e.target.value);
-              resetScope();
-            }}
+      <section className="report-filter-card" aria-label="Параметры отчёта">
+        <h3>Предмет и период</h3>
+        <div className="report-filters">
+          <label>
+            Предмет
+            <select
+              value={subjectId}
+              disabled={subjectsLoading}
+              onChange={(e) => {
+                setSubjectId(e.target.value);
+                resetScope();
+              }}
+            >
+              <option value="">{subjectsLoading ? 'Загрузка…' : 'Выберите предмет'}</option>
+              {subjects.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Период с
+            <input
+              aria-label="Период с"
+              type="date"
+              value={dateFrom}
+              onChange={(e) => {
+                setDateFrom(e.target.value);
+                resetScope();
+              }}
+            />
+          </label>
+          <label>
+            Период по
+            <input
+              aria-label="Период по"
+              type="date"
+              value={dateTo}
+              onChange={(e) => {
+                setDateTo(e.target.value);
+                resetScope();
+              }}
+            />
+          </label>
+          <button
+            className="report-btn"
+            type="button"
+            disabled={loading}
+            onClick={() => setRefresh((v) => v + 1)}
           >
-            <option value="">{subjectsLoading ? 'Загрузка…' : 'Выберите предмет'}</option>
-            {subjects.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Период с
-          <input
-            aria-label="Период с"
-            type="date"
-            value={dateFrom}
-            onChange={(e) => {
-              setDateFrom(e.target.value);
-              resetScope();
-            }}
-          />
-        </label>
-        <label>
-          Период по
-          <input
-            aria-label="Период по"
-            type="date"
-            value={dateTo}
-            onChange={(e) => {
-              setDateTo(e.target.value);
-              resetScope();
-            }}
-          />
-        </label>
-        <button
-          className="report-btn"
-          type="button"
-          disabled={loading}
-          onClick={() => setRefresh((v) => v + 1)}
-        >
-          Обновить
-        </button>
-      </div>
-      {subjectsError && (
-        <p className="report-error" role="alert">
-          {subjectsError}
-        </p>
-      )}
-      {!subjectsLoading && !subjectsError && !subjects.length && (
-        <p className="report-hint">У вас пока нет предметов с лекциями.</p>
-      )}
-      <details className="report-settings">
-        <summary>
-          Настройки расчёта · {config.durationMinutes} мин · порог {config.presentThreshold}% ·
-          разрыв {config.gapSeconds} сек
-        </summary>
-        <form onSubmit={applyConfig} className="report-settings-form">
-          <label>
-            Длительность, мин
-            <input
-              name="duration"
-              type="number"
-              min={1}
-              max={600}
-              step={1}
-              required
-              defaultValue={config.durationMinutes}
-            />
-          </label>
-          <label>
-            Присутствовал, %
-            <input
-              name="present"
-              type="number"
-              min={1}
-              max={100}
-              step={1}
-              required
-              defaultValue={config.presentThreshold}
-            />
-          </label>
-          <label>
-            Частично, %
-            <input
-              name="partial"
-              type="number"
-              min={1}
-              max={99}
-              step={1}
-              required
-              defaultValue={config.partialThreshold}
-            />
-          </label>
-          <label>
-            Допустимый разрыв, сек
-            <input
-              name="gap"
-              type="number"
-              min={5}
-              max={600}
-              step={1}
-              required
-              defaultValue={config.gapSeconds}
-            />
-          </label>
-          <button className="report-btn" type="submit">
-            Применить
+            Обновить
           </button>
-        </form>
-        <p className="report-hint">
-          Время — сумма интервалов между соседними отметками. Разрывы длиннее выбранного значения не
-          учитываются. Длительность применяется ко всем лекциям отчёта, поскольку фактическое время
-          окончания не сохраняется.
-        </p>
-        {configError && (
+        </div>
+        {subjectsError && (
           <p className="report-error" role="alert">
-            {configError}
+            {subjectsError}
           </p>
         )}
-      </details>
+        {!subjectsLoading && !subjectsError && !subjects.length && (
+          <p className="report-hint">У вас пока нет предметов с лекциями.</p>
+        )}
+        <details className="report-settings">
+          <summary>
+            Настройки расчёта · {config.durationMinutes} мин · порог {config.presentThreshold}% ·
+            разрыв {config.gapSeconds} сек
+          </summary>
+          <form onSubmit={applyConfig} className="report-settings-form">
+            <label>
+              Длительность, мин
+              <input
+                name="duration"
+                type="number"
+                min={1}
+                max={600}
+                step={1}
+                required
+                defaultValue={config.durationMinutes}
+              />
+            </label>
+            <label>
+              Присутствовал, %
+              <input
+                name="present"
+                type="number"
+                min={1}
+                max={100}
+                step={1}
+                required
+                defaultValue={config.presentThreshold}
+              />
+            </label>
+            <label>
+              Частично, %
+              <input
+                name="partial"
+                type="number"
+                min={1}
+                max={99}
+                step={1}
+                required
+                defaultValue={config.partialThreshold}
+              />
+            </label>
+            <label>
+              Допустимый разрыв, сек
+              <input
+                name="gap"
+                type="number"
+                min={5}
+                max={600}
+                step={1}
+                required
+                defaultValue={config.gapSeconds}
+              />
+            </label>
+            <button className="report-btn" type="submit">
+              Применить
+            </button>
+          </form>
+          <p className="report-hint">
+            Время — сумма интервалов между соседними отметками. Разрывы длиннее выбранного значения не
+            учитываются. Длительность применяется ко всем лекциям отчёта, поскольку фактическое время
+            окончания не сохраняется.
+          </p>
+          {configError && (
+            <p className="report-error" role="alert">
+              {configError}
+            </p>
+          )}
+        </details>
+      </section>
       {error && (
         <p className="report-error" role="alert">
           {error}
@@ -447,62 +450,66 @@ export default function TeacherAnalytics() {
       )}
       {report && (
         <>
-          <div className="report-scope">
-            <label>
-              Лекция
-              <select
-                value={lectureId}
-                onChange={(e) => {
-                  setLectureId(e.target.value);
-                  setGroupCode('');
-                  setStudentISU('');
-                  setPage(1);
-                }}
-              >
-                <option value="">Все лекции</option>
-                {report.lectures.map((l) => (
-                  <option key={l.lecture_id} value={l.lecture_id}>
-                    {dateLabel(l.date)} · №{l.lecture_id}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              Группа
-              <select
-                value={groupCode}
-                onChange={(e) => {
-                  setGroupCode(e.target.value);
-                  setStudentISU('');
-                  setPage(1);
-                }}
-              >
-                <option value="">Все группы</option>
-                {groupOptions.map((g) => (
-                  <option key={g} value={g}>
-                    {g}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              Студент
-              <select
-                value={studentISU}
-                onChange={(e) => {
-                  setStudentISU(e.target.value);
-                  setPage(1);
-                }}
-              >
-                <option value="">Все студенты</option>
-                {studentOptions.map((s) => (
-                  <option key={s.isu} value={s.isu}>
-                    {studentName(s)} · {s.isu}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
+          <section className="report-scope-card" aria-label="Уточнить выборку">
+            <h3>Уточнить выборку</h3>
+            <div className="report-scope">
+              <label>
+                Лекция
+                <select
+                  value={lectureId}
+                  onChange={(e) => {
+                    setLectureId(e.target.value);
+                    setGroupCode('');
+                    setStudentISU('');
+                    setPage(1);
+                  }}
+                >
+                  <option value="">Все лекции</option>
+                  {report.lectures.map((l) => (
+                    <option key={l.lecture_id} value={l.lecture_id}>
+                      {dateLabel(l.date)} · №{l.lecture_id}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Группа
+                <select
+                  value={groupCode}
+                  onChange={(e) => {
+                    setGroupCode(e.target.value);
+                    setStudentISU('');
+                    setPage(1);
+                  }}
+                >
+                  <option value="">Все группы</option>
+                  {groupOptions.map((g) => (
+                    <option key={g} value={g}>
+                      {g}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Студент
+                <select
+                  value={studentISU}
+                  onChange={(e) => {
+                    setStudentISU(e.target.value);
+                    setPage(1);
+                  }}
+                >
+                  <option value="">Все студенты</option>
+                  {studentOptions.map((s) => (
+                    <option key={s.isu} value={s.isu}>
+                      {studentName(s)} · {s.isu}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          </section>
+          <h3 className="report-section-title">Сводка за период</h3>
           <div className="report-metrics">
             <div>
               <span>Лекций в выборке</span>
@@ -562,6 +569,7 @@ export default function TeacherAnalytics() {
               </div>
             </section>
           )}
+          <h3 className="report-section-title">Детализация посещаемости</h3>
           <div className="report-toolbar">
             <div className="report-tabs" role="group" aria-label="Вид отчёта">
               {views.map((v) => (
@@ -578,27 +586,8 @@ export default function TeacherAnalytics() {
                 </button>
               ))}
             </div>
-            <div className="report-export">
-              <button
-                className="report-btn"
-                disabled={exporting || !scoped.items.length}
-                onClick={() => void exportReport('csv')}
-              >
-                CSV
-              </button>
-              <button
-                className="report-btn"
-                disabled={exporting || !scoped.items.length}
-                onClick={() => void exportReport('xlsx')}
-              >
-                {exporting ? 'Экспорт…' : 'Excel'}
-              </button>
-            </div>
           </div>
-          <p className="report-hint">
-            Экспорт включает все строки выбранных лекций, групп и студентов, независимо от страницы
-            и фильтра статуса.
-          </p>
+
           {exportError && (
             <p className="report-error" role="alert">
               {exportError}
@@ -728,6 +717,31 @@ export default function TeacherAnalytics() {
               </button>
             </div>
           )}
+          <section className="report-download-card" aria-label="Экспорт отчёта">
+            <div>
+              <h3>Экспорт отчёта</h3>
+              <p className="report-hint">
+                Экспорт включает все строки выбранных лекций, групп и студентов, независимо от страницы
+                и фильтра статуса.
+              </p>
+            </div>
+            <div className="report-export">
+              <button
+                className="report-btn"
+                disabled={exporting || !scoped.items.length}
+                onClick={() => void exportReport('csv')}
+              >
+                CSV
+              </button>
+              <button
+                className="report-btn"
+                disabled={exporting || !scoped.items.length}
+                onClick={() => void exportReport('xlsx')}
+              >
+                {exporting ? 'Экспорт…' : 'Excel'}
+              </button>
+            </div>
+          </section>
         </>
       )}
     </div>

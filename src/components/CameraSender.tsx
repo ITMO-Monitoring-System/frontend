@@ -307,11 +307,12 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   const displayError = localError || cameraError
 
   return (
-    <div style={{ padding: 8, borderRadius: 8, background: '#fff', boxShadow: '0 6px 18px rgba(0,0,0,0.06)' }}>
-      <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-        <div>
-          <div style={{ fontSize: 12, color: '#374151' }}>Камера браузера</div>
+    <div className="camera-sender">
+      <div className="camera-sender-row">
+        <div className="camera-device-field">
+          <div className="camera-field-label">Камера браузера</div>
           <select
+            aria-label="Камера браузера"
             value={activeDeviceId}
             onChange={(e) => handleDeviceChange(e.target.value)}
             disabled={running || connecting || disabled}
@@ -325,20 +326,21 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
           </select>
         </div>
 
-        <div>
-          <div style={{ fontSize: 12, color: '#374151' }}>FPS</div>
+        <div className="camera-fps-field">
+          <div className="camera-field-label">FPS</div>
           <input
             type="range"
+            aria-label="Частота кадров"
             min={1}
             max={15}
             value={fps}
             onChange={(e) => setFps(Number(e.target.value))}
             disabled={connecting || disabled}
           />
-          <div style={{ fontSize: 12 }}>{fps} fps</div>
+          <div className="camera-fps-value">{fps} fps</div>
         </div>
 
-        <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
+        <div className="camera-sender-buttons">
           <button className="btn ghost" onClick={handleRequestPermission} disabled={running || connecting || disabled}>
             Обновить камеры
           </button>
@@ -364,20 +366,20 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
       />
 
       {displayError && (
-        <div style={{ marginTop: 8, fontSize: 12, color: '#dc2626' }}>
+        <div className="camera-error">
           {displayError}
         </div>
       )}
 
       {cameraMode && (
-        <div style={{ marginTop: 4, fontSize: 11, color: '#374151' }}>
+        <div className="camera-mode">
           Поток камеры: {cameraMode.width}×{cameraMode.height}
           {cameraMode.frameRate ? ` • ${cameraMode.frameRate} fps` : ''}
           {' • без масштабирования браузером'}
         </div>
       )}
 
-      <div style={{ marginTop: 4, fontSize: 11, color: '#9ca3af' }}>
+      <div className="camera-sender-status">
         {running ? `Отправка ${fps} fps` : connecting ? 'Подключение…' : 'Ожидание'}
         {cameraMode ? ' • камера готова' : ''}
         {running ? ' • WS подключён' : ''}

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import './teacher-catalog.css';
 import { lectureStatus, type Lecture } from '../types';
 
 type Props = {
@@ -64,8 +65,12 @@ export default function TeacherLectureList(props: Props) {
 
   return (
     <section className="lecture-catalog" hidden={props.hidden}>
-      <header>
-        <h2>Мои лекции</h2>
+      <header className="catalog-heading">
+        <div>
+          <span className="catalog-eyebrow">Кабинет преподавателя</span>
+          <h2>Мои лекции</h2>
+          <p>Планируйте занятия и управляйте своими лекциями.</p>
+        </div>
         <button className="btn primary" disabled={props.busy} onClick={props.onCreate}>
           Создать лекцию
         </button>
@@ -116,7 +121,7 @@ export default function TeacherLectureList(props: Props) {
       )}
       {props.deleteError && <p className="lecture-form-error" role="alert">{props.deleteError}</p>}
       {!rows.length && !props.error && (
-        <p role="status">
+        <p className="catalog-empty" role="status">
           {props.loading
             ? 'Загрузка лекций…'
             : props.lectures.length
@@ -124,6 +129,7 @@ export default function TeacherLectureList(props: Props) {
               : 'Лекций пока нет'}
         </p>
       )}
+      {!!rows.length && <p className="catalog-result-count">Показано лекций: {rows.length}</p>}
       <div className="catalog-grid">
         {rows.map((lecture) => (
           <article key={lecture.id}>
@@ -151,7 +157,7 @@ export default function TeacherLectureList(props: Props) {
             </dl>
             <footer>
               <button
-                className="btn"
+                className="btn catalog-open"
                 disabled={props.busy && props.activeId !== lecture.id}
                 onClick={() => props.onOpen(lecture)}
               >

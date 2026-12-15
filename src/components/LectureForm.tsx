@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import axios from 'axios'
+import './teacher-catalog.css'
 import {
   createLecture, listDepartments, listGroupsByDepartment, listSubjects, updateLecture,
 } from '../services/api'
@@ -243,7 +244,10 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
       }}
     >
       <header className="modal-header">
-        <h3 id="lecture-form-title">{lecture ? 'Редактировать лекцию' : 'Создать лекцию'}</h3>
+        <div>
+          <span className="catalog-eyebrow">{lecture ? 'Параметры занятия' : 'Новое занятие'}</span>
+          <h3 id="lecture-form-title">{lecture ? 'Редактировать лекцию' : 'Создать лекцию'}</h3>
+        </div>
         <button className="modal-close" type="button" aria-label="Закрыть" disabled={saving} onClick={close}>×</button>
       </header>
       <form className="modal-body" onSubmit={submit} noValidate>
@@ -272,6 +276,7 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
           </div>
         )}
         <fieldset className="lecture-form-fields" disabled={saving || pendingDraft !== null}>
+          <legend className="lecture-form-section-title">Основная информация</legend>
           <label className="form-group lecture-form-wide">
             Предмет
             <select className="form-input" required value={form.subject} disabled={!options} onChange={e => change({ ...form, subject: e.target.value })}>
@@ -298,7 +303,7 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
               {cameraLabels.map(label => <option key={label} value={label} />)}
             </datalist>
           </label>
-          <section className="lecture-form-wide" aria-labelledby="lecture-groups-title">
+          <section className="lecture-form-wide lecture-form-audience" aria-labelledby="lecture-groups-title">
             <h4 id="lecture-groups-title">Потоки и группы</h4>
             <p>Откройте направление, чтобы выбрать весь поток или отдельные группы.</p>
             {!!options?.departments.length && (
@@ -369,7 +374,7 @@ export default function LectureForm({ lecture, teacherIsu, onClose, onSaved }: P
                 )
               })}
             </div>
-            <p role="status">
+            <p className="lecture-selection-summary" role="status">
               Групп выбрано: {selected.groupIds.length} · Студентов: {selected.complete ? selected.studentCount ?? '—' : '—'}
             </p>
           </section>
