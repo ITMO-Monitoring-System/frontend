@@ -8,6 +8,8 @@ const sortLabels: Record<string, string> = {
   subject: 'По предмету',
 };
 
+export type StartIntent = { action: 'create' } | { action: 'join'; runId: string | null };
+
 type Props = {
   hidden: boolean;
   lectures: Lecture[];
@@ -15,6 +17,7 @@ type Props = {
   error: string;
   deleteError: string;
   busy: boolean;
+  canBrowseWhileBusy?: boolean;
   deletingId: number | null;
   activeId: number | null;
   syncingId: number | null;
@@ -23,7 +26,7 @@ type Props = {
   onOpen: (lecture: Lecture) => void;
   onEdit: (lecture: Lecture) => void;
   onDelete: (lecture: Lecture) => void;
-  onStart: (lecture: Lecture) => void;
+  onStart: (lecture: Lecture, intent: StartIntent) => void;
 };
 
 export default function TeacherLectureList(props: Props) {
@@ -245,7 +248,7 @@ export default function TeacherLectureList(props: Props) {
             <footer>
               <button
                 className="btn catalog-open"
-                disabled={props.busy && props.activeId !== lecture.id}
+                disabled={props.busy && !props.canBrowseWhileBusy && props.activeId !== lecture.id}
                 onClick={() => props.onOpen(lecture)}
               >
                 Открыть
@@ -262,7 +265,9 @@ export default function TeacherLectureList(props: Props) {
               <button
                 className="btn primary"
                 disabled={props.busy || props.syncingId === lecture.id}
-                onClick={() => props.onStart(lecture)}
+                onClick={() => props.onStart(lecture, lecture.status === 'running'
+                  ? { action: 'join', runId: null }
+                  : { action: 'create' })}
               >
                 {lecture.status === 'running' ? 'Подключиться' : 'Запустить'}
               </button>

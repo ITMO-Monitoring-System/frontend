@@ -49,7 +49,7 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
         pendingEffects.push(() => { previous?.cleanup?.(); slots[i].cleanup = effect() })
       }
     },
-    useContext: () => null,
+    useContext: () => host.auth ?? null,
     useImperativeHandle() {},
     forwardRef: render => props => render(props, null),
   }
@@ -149,6 +149,11 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
   }
 }
 
+const snapshot = (url, state = 'none', run_id = null) => ({ data: {
+  lecture_id: Number(url.split('/').at(-2)), run_id, state, can_resume: state === 'running',
+  cleanup_pending: state === 'cleanup_pending',
+} })
+
 test('attendance reconnect and retrying a failed stop preserve observations for the same run', async t => {
   const sockets = [], reads = [], exports = [], lectureExports = [], alerts = [], stopRuns = []
   class EventsSocket {
@@ -171,7 +176,8 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
     observed_at: new Date(1700000000000 + seconds * 1000).toISOString(),
   })
   const reply = (run_id, observations, state = 'running') => ({ data: { lecture_id: 9, run_id, observations, state } })
-  let run = 'first'
+  let run = runA
+  let activeRun = null
   const view = renderComponent('../src/components/LectureView.tsx', {
     './TeacherLectureList': { default: 'TeacherLectureList', __esModule: true },
     '../services/api': {
@@ -187,10 +193,15 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
     axios: {
       isAxiosError: () => false,
       create: () => ({ interceptors: { request: { use() {} } },
+        get: async url => activeRun ? snapshot(url, 'running', activeRun) : snapshot(url),
         post: async (url, body) => {
-          if (!url.endsWith('/end')) return { data: { lecture_id: 9, run_id: run } }
+          if (!url.endsWith('/end')) {
+            activeRun = run
+            return { data: { ok: true, lecture_id: 9, run_id: run } }
+          }
           stopRuns.push(body.run_id)
           if (stopRuns.length === 1) throw new Error('Временная ошибка RabbitMQ')
+          activeRun = null
           return { data: { archive_error: 'lecture_archive_stop_failed' } }
         } }),
     },
@@ -199,8 +210,8 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
     sender: { prepare: async () => {}, start: async () => {}, stop() {}, isRunning: () => true },
   })
   t.after(() => view.unmount())
-  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); view.flush(); view.tick(0) }
-  const choose = () => view.find(node => node.type === 'TeacherLectureList').onStart({ id: 9 })
+  const settle = async () => { await new Promise(resolve => setImmediate(resolve)); view.flush(); view.tick(0) }
+  const choose = () => view.find(node => node.type === 'TeacherLectureList').onStart({ id: 9 }, { action: 'create' })
   const button = label => view.find(node => node.type === 'button' && node.props.children === label)
   const count = () => view.find(node => node.type === 'span' && node.props.className === 'badge').children
   choose()
@@ -208,7 +219,7 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
   sockets[0].open()
   assert.equal(reads.length, 0)
   sockets[0].ack()
-  reads[0].resolve(reply('first', [item('first', '101', 0)]))
+  reads[0].resolve(reply(runA, [item(runA, '101', 0)]))
   await settle()
   assert.equal(count(), 1)
 
@@ -216,8 +227,8 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
   view.tick(2000)
   sockets[1].open()
   sockets[1].ack()
-  sockets[1].message(item('first', '101', 10))
-  reads[1].resolve(reply('first', [item('first', '101', 0), item('first', '101', 10), item('first', '102', 4)]))
+  sockets[1].message(item(runA, '101', 10))
+  reads[1].resolve(reply(runA, [item(runA, '101', 0), item(runA, '101', 10), item(runA, '102', 4)]))
   await settle()
   assert.equal(count(), 2)
 
@@ -225,20 +236,20 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
   view.flush()
   await button('Подключить видео повторно').onClick()
   await settle()
-  assert.equal(view.camera().getRunId(), 'first')
+  assert.equal(view.camera().getRunId(), runA)
   assert.equal(button('Подключить видео повторно'), undefined)
 
   await button('Остановить лекцию').onClick()
   await settle()
   assert.match(view.find(node => node.props.role === 'alert').children, /Временная ошибка RabbitMQ/)
-  assert.equal(view.camera().getRunId(), 'first')
+  assert.equal(view.camera().getRunId(), runA)
   assert.equal(button('Подключить видео повторно'), undefined)
   await button('Повторить остановку').onClick()
   await settle()
-  assert.deepEqual(stopRuns, ['first', 'first'])
+  assert.deepEqual(stopRuns, [runA, runA])
   assert.match(view.find(node => node.props.role === 'alert').children, /архивацию лекции/)
   assert.equal(view.camera().getRunId(), null)
-  assert.equal(reads[2].runId, 'first')
+  assert.equal(reads[2].runId, runA)
   assert.equal(view.find(node => node.props.className === 'lecture-status').children[1].props.children, 'Завершается')
   assert.equal(button('Скачать .csv (сессия)').disabled, true)
   assert.equal(button('Скачать .csv (по лекциям)').disabled, true)
@@ -246,28 +257,31 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
   await button('Скачать .csv (по лекциям)').onClick()
   assert.equal(reads.length, 3)
   assert.deepEqual(exports, [])
-  reads[2].resolve(reply('first', [item('first', '101', 10)]))
+  reads[2].resolve(reply(runA, [item(runA, '101', 10)]))
   await settle()
   assert.equal(button('Скачать .csv (сессия)').disabled, true)
   view.tick(2000)
-  assert.equal(reads[3].runId, 'first')
-  reads[3].resolve(reply('first', [item('first', '101', 10), item('first', '103', 15)], 'completed'))
+  assert.equal(reads[3].runId, runA)
+  const completed = reply(runA, [
+    item(runA, '101', 0), item(runA, '101', 10), item(runA, '102', 4), item(runA, '103', 15),
+  ], 'completed')
+  reads[3].resolve(completed)
   await settle()
   assert.equal(button('Скачать .csv (сессия)').disabled, false)
   assert.equal(count(), 3)
   const late = button('Скачать .csv (сессия)').onClick()
-  reads[4].resolve(reply('first', [item('first', '101', 10), item('first', '103', 15)], 'completed'))
+  reads[4].resolve(completed)
   await late
   assert.deepEqual(exports[0].map(row => [row.id, row.totalMs]), [['101', 10000], ['102', null], ['103', null]])
   const byLectures = button('Скачать .csv (по лекциям)').onClick()
-  reads[5].resolve(reply('first', [item('first', '101', 10), item('first', '103', 15)], 'completed'))
+  reads[5].resolve(completed)
   await byLectures
   assert.deepEqual(lectureExports, [['101', '102', '103']])
   const obsoleteExport = button('Скачать .csv (сессия)').onClick()
-  run = 'second'
+  run = runB
   choose()
   await settle()
-  reads[6].resolve(reply('first', [item('first', '104', 20)], 'completed'))
+  reads[6].resolve(reply(runA, [item(runA, '104', 20)], 'completed'))
   await obsoleteExport
   await settle()
   assert.equal(count(), 0)
@@ -275,14 +289,14 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
   assert.deepEqual(alerts, [])
 })
 
-test('a pending start keeps the same lecture accessible and a failed start does not follow navigation', async t => {
+test('leaving while preparing cancels the pending start and keeps new errors on the correct card', async t => {
   const alerts = []
   let rejectCamera
   const view = renderComponent('../src/components/LectureView.tsx', {
     './TeacherLectureList': { default: 'TeacherLectureList', __esModule: true },
     axios: {
       isAxiosError: () => false,
-      create: () => ({ interceptors: { request: { use() {} } } }),
+      create: () => ({ interceptors: { request: { use() {} } }, get: async url => snapshot(url) }),
     },
   }, {}, {
     sender: { prepare: () => new Promise((_, reject) => { rejectCamera = reject }), stop() {} },
@@ -293,13 +307,22 @@ test('a pending start keeps the same lecture accessible and a failed start does 
   const status = () => view.find(node => node.props.className === 'lecture-status').children[1].props.children
   const back = () => { view.find(node => node.props.className === 'btn workspace-back').onClick(); view.flush() }
 
-  catalog().onStart({ id: 8 })
+  catalog().onStart({ id: 8 }, { action: 'create' })
+  await new Promise(resolve => setImmediate(resolve))
   view.flush()
   assert.equal(status(), 'Подключение')
   back()
-  assert.equal(catalog().busy, true)
-  assert.equal(catalog().activeId, 8)
+  assert.equal(catalog().busy, false)
+  assert.equal(catalog().activeId, null)
   catalog().onOpen({ id: 8 })
+  rejectCamera(new Error('Нет камеры'))
+  await new Promise(resolve => setImmediate(resolve))
+  view.flush()
+  assert.equal(status(), 'Ожидание')
+  assert.deepEqual(alerts, [])
+  // A failure in a new, explicit attempt still belongs to the current card.
+  catalog().onStart({ id: 8 }, { action: 'create' })
+  await new Promise(resolve => setImmediate(resolve))
   rejectCamera(new Error('Нет камеры'))
   await new Promise(resolve => setImmediate(resolve))
   view.flush()
@@ -329,9 +352,11 @@ test('attendance and a pending session CSV stay with their lecture across catalo
     axios: {
       isAxiosError: () => false,
       create: () => ({ interceptors: { request: { use() {} } },
+        get: async url => url.includes('/1/') && socket
+          ? snapshot(url, reads.length ? 'completed' : 'running', runA) : snapshot(url),
         post: async url => url.endsWith('/end')
           ? { data: { archive_error: 'delayed' } }
-          : { data: { run_id: 'run-a' } },
+          : { data: { ok: true, lecture_id: 1, run_id: runA } },
       }),
     },
   }, {}, {
@@ -345,7 +370,7 @@ test('attendance and a pending session CSV stay with their lecture across catalo
     sender: { prepare: async () => {}, start: async () => {}, stop() {}, isRunning: () => true },
   })
   t.after(() => view.unmount())
-  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); view.flush(); view.tick(0) }
+  const settle = async () => { await new Promise(resolve => setImmediate(resolve)); view.flush(); view.tick(0) }
   const catalog = () => view.find(node => node.type === 'TeacherLectureList')
   const visit = id => { catalog().onOpen({ id }); view.flush() }
   const back = () => { view.find(node => node.props.className === 'btn workspace-back').onClick(); view.flush() }
@@ -354,11 +379,13 @@ test('attendance and a pending session CSV stay with their lecture across catalo
   const count = () => view.find(node => node.props.className === 'badge').children
   const status = () => view.find(node => node.props.className === 'lecture-status').children[1].props.children
   const observation = isu => ({
-    lecture_id: 1, run_id: 'run-a', user: { isu }, observed_at: '2026-03-01T10:00:00Z',
+    lecture_id: 1, run_id: runA, user: { isu }, observed_at: '2026-03-01T10:00:00Z',
   })
-  const completed = { data: { lecture_id: 1, run_id: 'run-a', state: 'completed', observations: [observation('102')] } }
+  const completed = {
+    data: { lecture_id: 1, run_id: runA, state: 'completed', observations: [observation('101'), observation('102')] },
+  }
 
-  catalog().onStart({ id: 1 })
+  catalog().onStart({ id: 1 }, { action: 'create' })
   await settle()
   const hint = view.find(node => node.props.className === 'workspace-attendance-empty').children[1].props.children
   assert.doesNotMatch(hint, /после запуска/)
@@ -368,6 +395,8 @@ test('attendance and a pending session CSV stay with their lecture across catalo
   back()
   visit(1)
   assert.equal(count(), 1)
+  assert.equal(button('Остановить лекцию').disabled, true)
+  await settle()
   await button('Остановить лекцию').onClick()
   await settle()
   assert.equal(status(), 'Завершается')
@@ -390,6 +419,7 @@ test('attendance and a pending session CSV stay with their lecture across catalo
   visit(1)
   assert.equal(count(), 2)
   assert.equal(status(), 'Остановлена')
+  await settle()
   assert.equal(csv().disabled, false)
   const abandoned = csv().onClick()
   back()
@@ -401,10 +431,123 @@ test('attendance and a pending session CSV stay with their lecture across catalo
   assert.deepEqual(alerts, [])
   back()
   visit(1)
+  await settle()
   const current = csv().onClick()
   reads[2].resolve(completed)
   await current
   assert.deepEqual(exports, [['101', '102']])
+})
+
+test('a timed-out final read allows the same stop to be retried after visiting another lecture', async t => {
+  const posts = [], reads = [], exports = [], alertMessages = []
+  const view = renderComponent('../src/components/LectureView.tsx', {
+    './TeacherLectureList': { default: 'TeacherLectureList', __esModule: true },
+    '../services/api': {
+      getRunObservations: (id, runId, signal) =>
+        new Promise(resolve => reads.push({ id, runId, signal, resolve })),
+    },
+    '../utils/lecturePresence': { addObservation, presenceLabel },
+    '../utils/lectureStatusSync': { waitForLectureStatus: async () => true },
+    '../utils/exportXlsx': {
+      exportAttendanceToXlsx: rows => exports.push(Array.from(rows, row => row.id)),
+      exportSessionsToXlsx: sessions => exports.push([...sessions[1]]),
+    },
+    axios: {
+      isAxiosError: () => false,
+      create: () => ({
+        interceptors: { request: { use() {} } },
+        get: async url => url.includes('/1/') && posts.length
+          ? snapshot(url, 'stopping', runA) : snapshot(url),
+        post: (url, body, options) => url.endsWith('/end')
+          ? new Promise(resolve => posts.push({ url, body, options, resolve }))
+          : Promise.resolve({ data: { ok: true, lecture_id: 1, run_id: runA } }),
+      }),
+    },
+  }, {}, {
+    alert: message => alertMessages.push(message),
+    sender: { prepare: async () => {}, start: async () => {}, stop() {}, isRunning: () => true },
+  })
+  t.after(() => view.unmount())
+  const settle = async () => { await new Promise(resolve => setImmediate(resolve)); view.flush(); view.tick(0) }
+  const catalog = () => view.find(node => node.type === 'TeacherLectureList')
+  const visit = id => { catalog().onOpen({ id }); view.flush() }
+  const back = () => { view.find(node => node.props.className === 'btn workspace-back').onClick(); view.flush() }
+  const button = label => view.find(node => node.type === 'button' && node.props.children === label)
+  const csv = () => button('Скачать .csv (сессия)')
+  const allCsv = () => button('Скачать .csv (по лекциям)')
+  const count = () => view.find(node => node.props.className === 'badge').children
+  const status = () => view.find(node => node.props.className === 'lecture-status').children[1].props.children
+  const completed = isu => ({
+    data: {
+      lecture_id: 1, run_id: runA, state: 'completed', observations: [{
+        lecture_id: 1, run_id: runA, user: { isu }, observed_at: '2026-03-01T10:00:00Z',
+      }],
+    },
+  })
+
+  catalog().onStart({ id: 1 }, { action: 'create' })
+  await settle()
+  const stop = button('Остановить лекцию').onClick
+  const first = stop()
+  view.flush()
+  await stop()
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].options.timeout, 22_000)
+  assert.equal(posts[0].body.run_id, runA)
+  assert.equal(status(), 'Остановка')
+  assert.equal(csv().disabled, true)
+  assert.equal(allCsv().disabled, true)
+  back()
+  assert.equal(catalog().busy, true)
+  assert.equal(catalog().canBrowseWhileBusy, true)
+  visit(2)
+  assert.equal(status(), 'Ожидание')
+  assert.equal(button('Начать лекцию').disabled, true)
+  assert.equal(button('Остановить лекцию'), undefined)
+
+  posts[0].resolve({ data: {} })
+  await first
+  await settle()
+  assert.equal(reads[0].runId, runA)
+  assert.equal(count(), 0)
+  view.tick(15_000)
+  assert.equal(reads[0].signal.aborted, true)
+  reads[0].resolve(completed('999'))
+  await settle()
+  assert.equal(count(), 0)
+  assert.equal(status(), 'Ожидание')
+  assert.equal(view.find(node => node.props.role === 'alert'), undefined)
+  assert.equal(allCsv().disabled, true)
+
+  back()
+  visit(1)
+  assert.equal(status(), 'Ошибка')
+  assert.match(view.find(node => node.props.role === 'alert').children, /Повторите остановку/)
+  assert.equal(button('Повторить остановку').disabled, true)
+  await settle()
+  assert.equal(button('Повторить остановку').disabled, false)
+  const retry = button('Повторить остановку').onClick()
+  assert.equal(posts[1].body.run_id, runA)
+  posts[1].resolve({ data: {} })
+  await retry
+  await settle()
+  assert.equal(status(), 'Завершается')
+  assert.equal(csv().disabled, true)
+  assert.equal(allCsv().disabled, true)
+  reads[1].resolve(completed('101'))
+  await settle()
+  assert.equal(status(), 'Остановлена')
+  assert.equal(count(), 1)
+  assert.equal(csv().disabled, false)
+  assert.equal(allCsv().disabled, false)
+  const one = csv().onClick()
+  reads[2].resolve(completed('101'))
+  await one
+  const all = allCsv().onClick()
+  reads[3].resolve(completed('101'))
+  await all
+  assert.deepEqual(exports, [['101'], ['101']])
+  assert.deepEqual(alertMessages, [])
 })
 
 function overlay(t) {
@@ -1436,15 +1579,917 @@ for (const nextIsEmpty of [false, true]) {
     const view = overlay(t)
     const samples = []
     const moved = [0.4, 0.3, 0.1, 0.1]
-    receive(view, { id: 1, bbox: box }, frame(1, 0, () => samples.push('first')))
+    receive(view, { id: 1, bbox: box }, frame(1, 0, () => samples.push(runA)))
     view.renderOnly() // First observation committed; its canvas effect has not run yet.
-    receive(view, nextIsEmpty ? null : { id: 1, bbox: moved }, frame(2, 0, () => samples.push('second')))
+    receive(view, nextIsEmpty ? null : { id: 1, bbox: moved }, frame(2, 0, () => samples.push(runB)))
     view.flushEffects()
     assert.deepEqual(view.strokes, [pixels(box)])
-    assert.deepEqual(samples, ['first'])
+    assert.deepEqual(samples, [runA])
     view.flush()
-    assert.deepEqual(samples, nextIsEmpty ? ['first'] : ['first', 'second'])
+    assert.deepEqual(samples, nextIsEmpty ? [runA] : [runA, runB])
     view.tick(350)
-    assert.deepEqual(samples, nextIsEmpty ? ['first'] : ['first', 'second'])
+    assert.deepEqual(samples, nextIsEmpty ? [runA] : [runA, runB])
   })
 }
+
+test('full unmount after a timeout restores the exact run without camera or start, then reads both CSVs', async t => {
+  let phase = 'none', failed = true, cameras = 0, starts = 0
+  const ends = [], exports = [], reads = []
+  const mount = () => renderComponent('../src/components/LectureView.tsx', {
+    './TeacherLectureList': { default: 'TeacherLectureList', __esModule: true },
+    '../services/api': {
+      getRunObservations: (id, run, signal) =>
+        new Promise(resolve => reads.push({ id, run, signal, resolve })),
+    },
+    '../utils/lecturePresence': { addObservation, presenceLabel },
+    '../utils/lectureStatusSync': { waitForLectureStatus: async () => true },
+    '../utils/exportXlsx': {
+      exportAttendanceToXlsx: rows => exports.push(Array.from(rows, row => row.id)),
+      exportSessionsToXlsx: sessions => exports.push([...sessions[9]]),
+    },
+    axios: {
+      isAxiosError: () => false,
+      create: () => ({
+        interceptors: { request: { use() {} } },
+        get: async url => snapshot(url, phase, phase === 'none' ? null : runA),
+        post: async (url, body) => {
+          if (url.endsWith('/start')) { starts++; return { data: { ok: true, lecture_id: 9, run_id: runA } } }
+          ends.push(body.run_id)
+          if (failed) { failed = false; phase = 'stopping'; throw new Error('503') }
+          phase = 'completed'
+          return { data: { run_id: body.run_id, lecture_id: '9' } }
+        },
+      }),
+    },
+  }, {}, { sender: { prepare: async () => { cameras++ }, start: async () => {}, stop() {}, isRunning: () => true } })
+  let view = mount()
+  const settle = async () => { await new Promise(resolve => setImmediate(resolve)); view.flush(); view.tick(0) }
+  const catalog = () => view.find(node => node.type === 'TeacherLectureList')
+  const button = label => view.find(node => node.type === 'button' && node.props.children === label)
+  const csv = ['Скачать .csv (сессия)', 'Скачать .csv (по лекциям)']
+  catalog().onStart({ id: 9 }, { action: 'create' })
+  await settle()
+  await button('Остановить лекцию').onClick()
+  await settle()
+  assert.ok(button('Повторить остановку'))
+  view.unmount()
+  view = mount()
+  catalog().onOpen({ id: 9 })
+  await settle()
+  assert.equal(starts, 1)
+  assert.equal(cameras, 1)
+  assert.deepEqual(ends, [runA])
+  assert.ok(csv.every(name => button(name).disabled))
+  await button('Повторить остановку').onClick()
+  await settle()
+  assert.deepEqual(ends, [runA, runA])
+  assert.ok(csv.every(name => button(name).disabled))
+  const complete = { data: { lecture_id: 9, run_id: runA, state: 'completed', rejected_count: 1,
+    observations: [{ lecture_id: 9, run_id: runA, user: { isu: '101' }, observed_at: '2026-03-01T10:00:00Z' }],
+  } }
+  reads[0].resolve(complete)
+  await settle()
+  assert.match(view.find(node => node.props.role === 'alert').children, /Отклонено.*1/)
+  for (const name of csv) {
+    assert.equal(button(name).disabled, false)
+    const pending = button(name).onClick()
+    reads.at(-1).resolve(complete)
+    await pending
+  }
+  assert.deepEqual(exports, [['101'], ['101']])
+  view.unmount()
+  view = mount()
+  t.after(() => view.unmount())
+  catalog().onOpen({ id: 9 })
+  await settle()
+  assert.ok(csv.every(name => button(name).disabled))
+  reads.at(-1).resolve(complete)
+  await settle()
+  assert.ok(csv.every(name => !button(name).disabled))
+  assert.equal(ends.length, 2)
+  assert.equal(starts, 1)
+  assert.equal(cameras, 1)
+})
+
+test('stale state reads cannot switch lectures and an unavailable state never starts the camera', async t => {
+  const calls = []
+  let cameras = 0
+  const view = renderComponent('../src/components/LectureView.tsx', {
+    './TeacherLectureList': { default: 'TeacherLectureList', __esModule: true },
+    axios: { create: () => ({ interceptors: { request: { use() {} } },
+      get: (url, { signal }) => new Promise((resolve, reject) => calls.push({ url, signal, resolve, reject })),
+    }) },
+  }, {}, { sender: { prepare() { cameras++ }, stop() {} } })
+  t.after(() => view.unmount())
+  const settle = async () => { await new Promise(resolve => setImmediate(resolve)); view.flush() }
+  const catalog = () => view.find(node => node.type === 'TeacherLectureList')
+  const button = name => view.find(node => node.type === 'button' && node.props.children === name)
+  catalog().onStart({ id: 7 }, { action: 'create' })
+  view.flush()
+  view.find(node => node.props.className === 'btn workspace-back').onClick()
+  view.flush()
+  catalog().onOpen({ id: 8 })
+  assert.ok(calls[0].signal.aborted)
+  calls[1].reject(new Error('503'))
+  calls[0].resolve(snapshot(calls[0].url))
+  await settle()
+  assert.equal(cameras, 0)
+  assert.equal(button('Начать лекцию'), undefined)
+  assert.equal(button('Скачать .csv (по лекциям)').disabled, true)
+  const retry = button('Повторить проверку').onClick()
+  calls[2].resolve(snapshot(calls[2].url, 'cleanup_pending', runB))
+  await retry
+  await settle()
+  assert.match(view.find(node => node.props.role === 'alert').children, /архива/)
+  assert.ok(button('Повторить остановку'))
+  assert.equal(cameras, 0)
+})
+
+const runA = '01234567-89ab-4cde-8123-456789abcdef'
+const runB = '01234567-89ab-4cde-8123-456789abcdee'
+const sessionCsv = 'Скачать .csv (сессия)'
+const summaryCsv = 'Скачать .csv (по лекциям)'
+
+function deferred() {
+  let resolve, reject
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail })
+  return { promise, resolve, reject }
+}
+
+async function lectureActions(t, WebSocket) {
+  const events = { checks: [], starts: [], ends: [], saved: [], files: [], alerts: [], prepared: 0, streams: 0, releases: 0 }
+  const lectures = [1, 2].map(id => ({
+    id, subject_id: id, subject_name: 'Lecture ' + id, date: '2026-03-01T10:00:00Z',
+    department_codes: [], group_ids: [], status: 'running',
+  }))
+  const states = new Map([[1, 'running'], [2, 'stopping']])
+  const response = (id, state = states.get(id)) => snapshot(
+    `api/lectures/${id}/run-state`, state, state === 'none' ? null : id === 1 ? runA : runB,
+  )
+  const saved = (id, run) => ({ data: {
+    lecture_id: id, run_id: run, state: 'completed', observations: [{
+      lecture_id: id, run_id: run, user: { isu: String(id * 100) }, observed_at: '2026-03-01T10:00:00Z',
+    }],
+  } })
+  const api = {
+    check: id => response(id),
+    prepare: () => {},
+    start: (id, body) => ({ data: { ok: true, lecture_id: id, run_id: body.expected_run_id ?? runB } }),
+    end: (id, body) => ({ data: { lecture_id: id, run_id: body.run_id } }),
+    read: saved,
+  }
+  const view = renderComponent('../src/components/LectureView.tsx', {
+    './TeacherLectureList': { default: 'TeacherLectureList', __esModule: true },
+    '../types': { lectureStatus: {} },
+    '../services/api': {
+      listLecturesByTeacher: async () => ({ data: lectures }),
+      getRunObservations: async (id, run, signal) => {
+        events.saved.push({ id, run, signal })
+        return api.read(id, run, signal)
+      },
+    },
+    '../utils/lecturePresence': { addObservation, presenceLabel },
+    '../utils/lectureStatusSync': { waitForLectureStatus: async () => true },
+    '../utils/exportXlsx': {
+      exportAttendanceToXlsx: rows => events.files.push(Array.from(rows, x => x.id)),
+      exportSessionsToXlsx: sessions => events.files.push(Object.fromEntries(
+        Object.entries(sessions).map(([k, v]) => [k, [...v]]),
+      )),
+    },
+    axios: {
+      isAxiosError: error => !!error?.response,
+      create: () => ({
+        interceptors: { request: { use() {} } },
+        get: async (url, options) => {
+          const id = Number(url.split('/').at(-2))
+          events.checks.push(id)
+          return api.check(id, options)
+        },
+        post: async (url, body) => {
+          const id = Number(url.split('/').at(-2))
+          if (url.endsWith('/start')) {
+            events.starts.push([id, body.expected_run_id])
+            return api.start(id, body)
+          }
+          events.ends.push([id, body.run_id])
+          return api.end(id, body)
+        },
+      }),
+    },
+  }, {}, {
+    auth: { user: { isu: 'teacher' } },
+    WebSocket,
+    alert: message => events.alerts.push(message),
+    sender: {
+      prepare: async () => { events.prepared++; await api.prepare() },
+      start: async () => { events.streams++; await api.connect?.() },
+      stop() { events.releases++ }, isRunning: () => true,
+    },
+  })
+  t.after(() => view.unmount())
+  const settle = async () => { await new Promise(resolve => setImmediate(resolve)); view.flush(); view.tick(0) }
+  const button = text => view.find(node => node.type === 'button' && node.props.children === text)
+  const back = () => { view.find(node => node.props.className === 'btn workspace-back').onClick(); view.flush() }
+  // Exercise the real footer handler, including its decision between joining and creating a run.
+  const card = (id, text) => {
+    const props = view.find(node => node.type === 'TeacherLectureList')
+    const catalog = renderComponent('../src/components/TeacherLectureList.tsx', { '../types': { lectureStatus: {} } },
+      { ...props, lectures: props.lectures.filter(lecture => lecture.id === id) })
+    const action = catalog.find(node => node.type === 'button' && node.props.children === text)
+    assert.ok(action && !action.disabled, 'Expected enabled catalog action ' + text)
+    action.onClick()
+    catalog.unmount()
+    view.flush()
+  }
+  await settle()
+  return { api, lectures, states, events, response, saved, view, settle, button, back, card }
+}
+
+for (const state of ['none', 'completed']) {
+  test(`catalog join never creates a run when the fresh state is ${state}`, async t => {
+    const { states, card, settle, events, view, button } = await lectureActions(t)
+    states.set(1, state)
+    card(1, 'Подключиться')
+    await settle()
+    assert.deepEqual(events.starts, [])
+    assert.equal(events.prepared, 0)
+    assert.equal(events.streams, 0)
+    assert.equal(view.camera().autoPreview, false)
+    assert.deepEqual(events.saved.map(x => x.run), state === 'completed' ? [runA] : [])
+    assert.equal(button('Начать лекцию').disabled, false)
+    button('Начать лекцию').onClick()
+    await settle()
+    assert.deepEqual(events.starts, [[1, null]])
+    assert.equal(events.streams, 1)
+  })
+}
+
+for (const hold of ['end', 'read']) {
+  test(`opening B during A's pending ${hold} restores B automatically and exports both lectures`, async t => {
+    const { api, card, back, settle, events, saved, view, button } = await lectureActions(t)
+    const gate = deferred()
+    const original = api[hold]
+    api[hold] = async (...args) => {
+      if (args[0] === 1) await gate.promise
+      return original(...args)
+    }
+    card(1, 'Открыть')
+    await settle()
+    button('Остановить лекцию').onClick()
+    await settle()
+    assert.deepEqual(events.ends, [[1, runA]])
+    if (hold === 'read') assert.equal(events.saved[0].run, runA)
+    back()
+    card(2, 'Открыть')
+    const blocked = async () => {
+      assert.equal(view.camera().autoPreview, false)
+      for (const name of [sessionCsv, summaryCsv]) {
+        assert.equal(button(name).disabled, true)
+        await button(name).onClick()
+      }
+      assert.deepEqual(events.files, [])
+    }
+    await blocked()
+    gate.resolve()
+    await settle()
+    assert.deepEqual(events.checks, [1, 2])
+    await blocked()
+    assert.equal(events.prepared, 0)
+    assert.deepEqual(events.starts, [])
+    assert.equal(button('Повторить остановку').disabled, false)
+    await button('Повторить остановку').onClick()
+    await settle()
+    assert.deepEqual(events.ends, [[1, runA], [2, runB]])
+    api.read = saved
+    for (const name of [sessionCsv, summaryCsv]) {
+      assert.equal(button(name).disabled, false)
+      await button(name).onClick()
+    }
+    assert.deepEqual(events.files, [['200'], { 1: ['100'], 2: ['200'] }])
+  })
+}
+
+test('catalog join uses one confirmed UUID, while a create action needs a separate join click', async t => {
+  const running = await lectureActions(t)
+  running.card(1, 'Подключиться')
+  await running.settle()
+  assert.deepEqual(running.events.starts, [[1, runA]])
+  assert.equal(running.events.streams, 1)
+  const scheduled = await lectureActions(t)
+  scheduled.lectures[0].status = 'scheduled'
+  scheduled.card(1, 'Запустить')
+  await scheduled.settle()
+  assert.deepEqual(scheduled.events.starts, [])
+  assert.equal(scheduled.events.prepared, 0)
+  scheduled.button('Подключиться').onClick()
+  await scheduled.settle()
+  assert.deepEqual(scheduled.events.starts, [[1, runA]])
+  assert.equal(scheduled.events.streams, 1)
+})
+
+test('card join cannot follow a new UUID, a non-resumable run can be stopped without a camera', async t => {
+  const { card, settle, button, events, api, response } = await lectureActions(t)
+  card(1, 'Открыть')
+  await settle()
+  const changed = response(1)
+  changed.data.run_id = runB
+  changed.data.can_resume = false
+  api.check = () => changed
+  button('Подключиться').onClick()
+  await settle()
+  assert.equal(button('Подключиться').disabled, true)
+  button('Подключиться').onClick()
+  await settle()
+  assert.deepEqual(events.starts, [])
+  assert.equal(events.prepared, 0)
+  await button('Остановить лекцию').onClick()
+  await settle()
+  assert.deepEqual(events.ends, [[1, runB]])
+})
+
+test('a command for one displayed UUID cannot join another resumable run', async t => {
+  const { card, settle, button, events, api, response } = await lectureActions(t)
+  card(1, 'Открыть')
+  await settle()
+  api.check = () => snapshot('lectures/1/run-state', 'running', runB)
+  button('Подключиться').onClick()
+  await settle()
+  assert.deepEqual(events.starts, [])
+  assert.equal(events.prepared, 0)
+  assert.equal(button('Подключиться').disabled, false)
+  button('Подключиться').onClick()
+  await settle()
+  assert.deepEqual(events.starts, [[1, runB]])
+  assert.equal(events.streams, 1)
+})
+
+test('409 between the check and POST releases the prepared camera and rechecks once without replay', async t => {
+  const { card, states, api, events, view, settle } = await lectureActions(t)
+  api.start = () => {
+    states.set(1, 'none')
+    throw { response: { status: 409 } }
+  }
+  card(1, 'Подключиться')
+  await settle()
+  assert.deepEqual(events.checks, [1, 1])
+  assert.deepEqual(events.starts, [[1, runA]])
+  assert.equal(events.prepared, 1)
+  assert.equal(events.releases, 1)
+  assert.equal(events.streams, 0)
+  assert.equal(view.camera().autoPreview, false)
+})
+
+for (const invalid of [{ lecture_id: 2 }, { run_id: runB }, { run_id: null }, { ok: false }]) {
+  test(`no video socket for an invalid start confirmation ${JSON.stringify(invalid)}`, async t => {
+    const { card, settle, button, api, events, view } = await lectureActions(t)
+    api.start = () => ({ data: { ok: true, lecture_id: 1, run_id: runA, ...invalid } })
+    card(1, 'Подключиться')
+    await settle()
+    assert.equal(events.streams, 0)
+    assert.equal(events.releases, 1)
+    assert.equal(view.camera().autoPreview, false)
+    assert.ok(button('Повторить проверку'))
+    assert.equal(button(summaryCsv).disabled, true)
+  })
+}
+
+test('invalid lookup or timeout keeps camera and exports closed until an explicit read-only retry', async t => {
+  const { api, card, button, events, view, settle, response } = await lectureActions(t)
+  const invalid = response(1)
+  invalid.data.run_id = 'not-a-uuid'
+  api.check = () => invalid
+  card(1, 'Подключиться')
+  await settle()
+  let timeout
+  api.check = (_, options) => { timeout = options.timeout; throw new Error('timeout') }
+  button('Повторить проверку').onClick()
+  await settle()
+  assert.equal(timeout, 8000)
+  assert.equal(view.camera().autoPreview, false)
+  assert.equal(button(summaryCsv).disabled, true)
+  api.check = responseId => response(responseId)
+  button('Повторить проверку').onClick()
+  await settle()
+  assert.deepEqual(events.checks, [1, 1, 1])
+  assert.ok(button('Подключиться'))
+  assert.equal(events.prepared, 0)
+  assert.deepEqual(events.starts, [])
+})
+
+for (const step of ['prepare', 'start']) {
+  test(`leaving during ${step} prevents a stale continuation from starting the next card`, async t => {
+    const { api, card, back, settle, events, view, button } = await lectureActions(t)
+    const delayed = deferred()
+    api[step] = () => delayed.promise
+    card(1, 'Подключиться')
+    await settle()
+    back()
+    card(2, 'Открыть')
+    await settle()
+    delayed.resolve({ data: { ok: true, lecture_id: 1, run_id: runA } })
+    await settle()
+    assert.equal(events.streams, 0)
+    assert.equal(events.starts.length, step === 'prepare' ? 0 : 1)
+    assert.deepEqual(events.checks, [1, 2])
+    assert.equal(view.camera().autoPreview, false)
+    assert.ok(button('Повторить остановку'))
+    assert.equal(button(summaryCsv).disabled, true)
+  })
+}
+
+test('after A → B → A, neither a stale response nor a stale handler can enable an action', async t => {
+  const { card, back, api, button, events, settle, response, view } = await lectureActions(t)
+  const requests = [deferred(), deferred(), deferred()]
+  api.check = () => requests[events.checks.length - 1].promise
+  card(1, 'Открыть')
+  requests[0].resolve(response(1))
+  await settle()
+  const oldJoin = button('Подключиться').onClick
+  const oldEnd = button('Остановить лекцию').onClick
+  back()
+  card(2, 'Открыть')
+  back()
+  card(1, 'Открыть')
+  requests[1].reject(new Error('503'))
+  await settle()
+  oldJoin()
+  await oldEnd()
+  assert.equal(view.camera().autoPreview, false)
+  assert.equal(button(summaryCsv).disabled, true)
+  requests[2].resolve(response(1, 'completed'))
+  await settle()
+  oldJoin()
+  await oldEnd()
+  assert.deepEqual(events.checks, [1, 2, 1])
+  assert.deepEqual(events.ends, [])
+  assert.equal(events.prepared, 0)
+  assert.equal(button(summaryCsv).disabled, false)
+})
+
+for (const state of ['cleanup_pending', 'completed', 'unavailable']) {
+  test(`a delayed stop resumes exactly the selected B lookup with state ${state}`, async t => {
+    const { api, card, back, button, settle, events, response, view } = await lectureActions(t)
+    const stopped = deferred()
+    api.end = () => stopped.promise
+    api.check = id => {
+      if (id === 2 && state === 'unavailable') throw new Error('503')
+      return response(id, id === 2 ? state : 'running')
+    }
+    card(1, 'Открыть')
+    await settle()
+    button('Остановить лекцию').onClick()
+    await settle()
+    back()
+    card(2, 'Открыть')
+    stopped.resolve({ data: { lecture_id: 1, run_id: runA } })
+    await settle()
+    assert.equal(view.camera().autoPreview, false)
+    assert.deepEqual(events.checks, [1, 2])
+    assert.deepEqual(events.ends, [[1, runA]])
+    if (state === 'completed') {
+      assert.deepEqual(events.saved.map(x => x.run), [runA, runB])
+      assert.equal(button(sessionCsv).disabled, false)
+    } else {
+      assert.ok(button(state === 'unavailable' ? 'Повторить проверку' : 'Повторить остановку'))
+      assert.equal(button(summaryCsv).disabled, true)
+    }
+  })
+}
+
+for (const mode of ['503', 'lost', 'read-timeout']) {
+  test(`A's ${mode} keeps its UUID and offers a way back from B`, async t => {
+    const { api, card, back, view, button, settle, events, states, saved } = await lectureActions(t)
+    const gate = deferred()
+    if (mode === 'read-timeout') api.read = () => gate.promise
+    else api.end = () => gate.promise
+    card(1, 'Открыть')
+    await settle()
+    button('Остановить лекцию').onClick()
+    await settle()
+    back()
+    card(2, 'Открыть')
+    if (mode === 'read-timeout') view.tick(15_000)
+    else gate.reject(new Error(mode))
+    await settle()
+    assert.equal(button(summaryCsv).disabled, true)
+    assert.equal(view.camera().autoPreview, false)
+    assert.deepEqual(events.checks, [1, 2])
+    states.set(1, mode === '503' ? 'stopping' : 'completed')
+    api.read = saved
+    button('Вернуться к остановке').onClick()
+    await settle()
+    if (mode === '503') {
+      api.end = () => ({ data: { lecture_id: 1, run_id: runA } })
+      await button('Повторить остановку').onClick()
+      await settle()
+    }
+    if (mode === 'read-timeout') gate.resolve(saved(2, runB))
+    await settle()
+    assert.deepEqual(events.ends, mode === '503' ? [[1, runA], [1, runA]] : [[1, runA]])
+    await button(sessionCsv).onClick()
+    assert.deepEqual(events.files, [['100']])
+  })
+}
+
+for (const file of [sessionCsv, summaryCsv]) {
+  test(`pending ${file} cannot download after navigation and a new stop`, async t => {
+    const { api, card, states, back, events, saved, button, settle } = await lectureActions(t)
+    states.set(1, 'completed')
+    card(1, 'Открыть')
+    await settle()
+    const gate = deferred()
+    api.read = () => gate.promise
+    const download = button(file).onClick
+    const pending = download()
+    const signal = events.saved.at(-1).signal
+    back()
+    card(2, 'Открыть')
+    await settle()
+    assert.ok(signal.aborted)
+    api.read = saved
+    await button('Повторить остановку').onClick()
+    await settle()
+    gate.resolve(saved(1, runA))
+    await pending
+    await download()
+    assert.deepEqual(events.files, [])
+    await button(file).onClick()
+    assert.deepEqual(events.files, file === sessionCsv ? [['200']] : [{ 1: ['100'], 2: ['200'] }])
+  })
+}
+
+const retryCamera = 'Подключить видео повторно'
+const endLecture = 'Остановить лекцию'
+
+async function localStream(t) {
+  const ui = await lectureActions(t)
+  ui.card(1, 'Подключиться')
+  await ui.settle()
+  assert.deepEqual(ui.events.starts, [[1, runA]])
+  assert.equal(ui.events.streams, 1)
+  assert.equal(ui.view.camera().getRunId(), runA)
+  return ui
+}
+
+function disconnect(ui) {
+  ui.view.camera().onStateChange('error')
+  ui.view.flush()
+  assert.equal(ui.button(retryCamera).disabled, false)
+  return ui.button(retryCamera).onClick
+}
+
+function denyResume(ui) {
+  const denied = ui.response(1)
+  denied.data.can_resume = false
+  ui.api.check = () => denied
+}
+
+test('reopening a disconnected local run with can_resume=false cannot restart video', async t => {
+  const ui = await localStream(t)
+  const { card, back, events, button, settle, view } = ui
+  const stale = disconnect(ui)
+  back()
+  denyResume(ui)
+  card(1, 'Открыть')
+  await settle()
+  await stale()
+  await button(retryCamera)?.onClick()
+  await settle()
+  assert.equal(events.streams, 1, 'a forbidden retry must not call sender.start a second time')
+  assert.ok(!button(retryCamera) || button(retryCamera).disabled)
+  assert.equal(events.prepared, 1)
+  assert.equal(view.camera().autoPreview, false)
+  assert.deepEqual(events.starts, [[1, runA]])
+  assert.deepEqual(events.checks, [1, 1])
+  assert.deepEqual(events.ends, [])
+  assert.ok(view.find(node => node.props.role === 'status' && /съёмка прервана/i.test(node.props.children)))
+  assert.equal(button(endLecture).disabled, false)
+  await button(endLecture).onClick()
+  await settle()
+  assert.deepEqual(events.ends, [[1, runA]])
+  assert.deepEqual(events.saved.map(x => [x.id, x.run]), [[1, runA]])
+  assert.equal(button(sessionCsv).disabled, false)
+  assert.equal(view.find(node => node.props.role === 'status' && /съёмка прервана/i.test(node.props.children)), undefined)
+})
+
+function replacedInOtherTab(ui) {
+  ui.api.check = id => id === 1 ? snapshot('lectures/1/run-state', 'running', runB) : ui.response(id)
+  ui.api.read = (id, run) => {
+    const result = ui.saved(id, run)
+    if (id === 1 && run === runB) result.data.observations[0].user.isu = '150'
+    return result
+  }
+  ui.back()
+  ui.card(1, 'Открыть')
+}
+
+test('summary retains A1 when another tab starts A2 without a local stop', async t => {
+  const ui = await localStream(t)
+  const { button, events, view, settle } = ui
+  replacedInOtherTab(ui)
+  await settle()
+  assert.deepEqual(events.ends, [])
+  assert.equal(button('Подключиться').disabled, false)
+  button('Подключиться').onClick()
+  await settle()
+  assert.deepEqual(events.starts, [[1, runA], [1, runB]])
+  assert.equal(view.camera().getRunId(), runB)
+  await button(endLecture).onClick()
+  await settle()
+  assert.deepEqual(events.ends, [[1, runB]])
+  await button(sessionCsv).onClick()
+  await button(summaryCsv).onClick()
+  assert.deepEqual(events.files, [['150'], { 1: ['100', '150'] }])
+  assert.deepEqual(events.saved.slice(-2).map(x => [x.id, x.run]), [[1, runA], [1, runB]])
+})
+
+test('video retry rechecks A1 once, ignores duplicate and stale clicks, keeps a healthy stream on reopen', async t => {
+  const ui = await localStream(t)
+  const { events, button, card, back, settle, view, api, response } = ui
+  const retry = disconnect(ui)
+  const check = deferred()
+  const opening = deferred()
+  api.check = () => check.promise
+  api.connect = () => opening.promise
+  const first = retry()
+  retry()
+  await settle()
+  assert.deepEqual(events.checks, [1, 1])
+  assert.equal(events.streams, 1)
+  assert.equal(button(endLecture).disabled, true)
+  check.resolve(response(1))
+  await settle()
+  retry()
+  assert.equal(events.streams, 2)
+  opening.resolve()
+  await first
+  await settle()
+  await retry()
+  assert.equal(button(retryCamera), undefined)
+  assert.equal(view.camera().getRunId(), runA)
+  assert.deepEqual(events.checks, [1, 1])
+  back()
+  card(1, 'Открыть')
+  await settle()
+  assert.deepEqual(events.checks, [1, 1, 1])
+  assert.equal(events.releases, 0)
+  assert.equal(events.streams, 2)
+  assert.deepEqual(events.starts, [[1, runA]])
+  assert.deepEqual(events.ends, [])
+})
+
+for (const state of ['denied', 'timeout', 'wrong-lecture', 'replaced', 'completed', 'none', 'stopping', 'cleanup_pending']) {
+  test(`video retry never opens the camera on ${state} or redirects A1 to A2`, async t => {
+    const ui = await localStream(t)
+    const { api, button, view, events, settle, response } = ui
+    const retry = disconnect(ui)
+    let timeout
+    if (state === 'denied') denyResume(ui)
+    else api.check = (_, options) => {
+      if (state === 'timeout') {
+        timeout = options.timeout
+        throw new Error('timeout')
+      }
+      if (state === 'wrong-lecture') return response(2, 'running')
+      if (state === 'replaced') return snapshot('lectures/1/run-state', 'running', runB)
+      return response(1, state)
+    }
+    await retry()
+    await settle()
+    await retry()
+    assert.deepEqual(events.checks, [1, 1])
+    assert.equal(view.camera().autoPreview, false)
+    assert.equal(events.streams, 1)
+    assert.equal(events.prepared, 1)
+    assert.deepEqual(events.starts, [[1, runA]])
+    assert.deepEqual(events.ends, [])
+    if (state === 'timeout' || state === 'wrong-lecture') {
+      if (state === 'timeout') assert.equal(timeout, 8000)
+      api.check = id => response(id)
+      await button('Повторить проверку').onClick()
+      await settle()
+      assert.equal(button(retryCamera).disabled, false)
+      assert.equal(events.streams, 1)
+    } else if (state === 'replaced') {
+      assert.equal(button('Подключиться').disabled, false)
+      assert.equal(view.camera().getRunId(), null)
+    } else if (state === 'completed') {
+      assert.deepEqual(events.saved.map(x => x.run), [runA])
+      assert.equal(button(sessionCsv).disabled, false)
+    } else if (state === 'denied') {
+      assert.equal(button(endLecture).disabled, false)
+      assert.ok(!button(retryCamera) || button(retryCamera).disabled)
+    }
+  })
+}
+
+test('late permission for A1 cannot start video after leaving and opening A2', async t => {
+  const ui = await localStream(t)
+  const { api, events, settle, button, response, view } = ui
+  const retry = disconnect(ui)
+  const check = deferred()
+  let signal
+  api.check = (_, options) => { signal = options.signal; return check.promise }
+  const attempt = retry()
+  replacedInOtherTab(ui)
+  await settle()
+  assert.equal(signal.aborted, true)
+  button('Подключиться').onClick()
+  await settle()
+  check.resolve(response(1))
+  await attempt
+  await retry()
+  await settle()
+  assert.equal(view.camera().getRunId(), runB)
+  assert.deepEqual(events.starts, [[1, runA], [1, runB]])
+  assert.equal(events.streams, 2)
+  assert.equal(events.prepared, 2)
+  assert.deepEqual(events.ends, [])
+})
+
+for (const problem of ['running', 'read error', 'wrong run', 'wrong lecture', 'wrong observation']) {
+  test(`summary retries unavailable A1 (${problem}) without changing A2`, async t => {
+    const ui = await localStream(t)
+    const { api, events, button, settle, view } = ui
+    replacedInOtherTab(ui)
+    const read = api.read
+    api.read = (id, run) => {
+      if (run !== runA) return read(id, run)
+      if (problem === 'read error') throw new Error('503')
+      if (problem === 'wrong run') return read(id, runB)
+      if (problem === 'wrong lecture') return read(2, run)
+      const result = read(id, run)
+      if (problem === 'wrong observation') result.data.observations[0].run_id = runB
+      else result.data.state = 'running'
+      return result
+    }
+    await settle()
+    button('Подключиться').onClick()
+    await settle()
+    assert.equal(view.camera().getRunId(), runB)
+    assert.equal(button(endLecture).disabled, false)
+    await button(endLecture).onClick()
+    await settle()
+    await button(summaryCsv).onClick()
+    assert.deepEqual(events.files, [])
+    assert.match(events.alerts.at(-1), problem === 'running' ? /завершает/ : problem === 'read error' ? /503/ : /другого запуска/)
+    await button(sessionCsv).onClick()
+    assert.deepEqual(events.files, [['150']])
+    api.read = read
+    await button(summaryCsv).onClick()
+    assert.deepEqual(events.files, [['150'], { 1: ['100', '150'] }])
+    assert.deepEqual(events.ends, [[1, runB]])
+  })
+}
+
+test('late subscription read for A1 cannot change attendance, status or stop target of A2', async t => {
+  const sockets = []
+  class Socket {
+    static OPEN = 1
+    readyState = 1
+    constructor() { sockets.push(this) }
+    close() {}
+    send(text) {
+      const request = JSON.parse(text)
+      if (request.action === 'subscribe') this.onmessage({ data: JSON.stringify({ ...request, type: 'subscribed' }) })
+    }
+  }
+  // Hold the first subscription read across the change of UUID.
+  const gate = deferred()
+  const ui = await lectureActions(t, Socket)
+  const { api, events, button, view, settle } = ui
+  api.read = () => gate.promise
+  ui.card(1, 'Подключиться')
+  await settle()
+  const earlier = events.saved[0]
+  assert.equal(earlier.run, runA)
+  replacedInOtherTab(ui)
+  await settle()
+  button('Подключиться').onClick()
+  await settle()
+  assert.equal(earlier.signal.aborted, true)
+  gate.resolve(ui.saved(1, runA))
+  await settle()
+  assert.equal(sockets.length, 2)
+  assert.equal(view.find(node => node.props.className === 'badge').children, 1)
+  assert.ok(view.find(node => node.type === 'strong' && node.props.children[0] === '150'))
+  assert.equal(view.find(node => node.props.className === 'lecture-status').children[1].props.children, 'Идёт')
+  assert.equal(view.camera().getRunId(), runB)
+  assert.equal(button(endLecture).disabled, false)
+  await button(endLecture).onClick()
+  await settle()
+  assert.deepEqual(events.ends, [[1, runB]])
+})
+
+test('summary deduplicates students across runs, retains other lectures and supports empty A2', async t => {
+  const ui = await localStream(t)
+  const { api, button, settle, events, states, card, back } = ui
+  replacedInOtherTab(ui)
+  const read = api.read
+  const other = '01234567-89ab-4cde-8123-456789abcded'
+  api.check = id => snapshot(`lectures/${id}/run-state`, states.get(id), id === 1 ? runB : other)
+  api.read = (id, run) => {
+    const result = read(id, run)
+    if (run === runB) result.data.observations.push(...ui.saved(id, run).data.observations)
+    return result
+  }
+  await settle()
+  button('Подключиться').onClick()
+  await settle()
+  await button(endLecture).onClick()
+  await settle()
+  states.set(1, 'completed')
+  states.set(2, 'completed')
+  for (const id of [1, 2, 1]) {
+    back()
+    card(id, 'Открыть')
+    await settle()
+  }
+  await button(summaryCsv).onClick()
+  assert.deepEqual(events.files, [{ 1: ['100', '150'], 2: ['200'] }])
+  api.read = (id, run) => {
+    const result = read(id, run)
+    if (run === runB) result.data.observations = []
+    return result
+  }
+  await button(sessionCsv).onClick()
+  await button(summaryCsv).onClick()
+  assert.deepEqual(events.files.slice(1), [[], { 1: ['100'], 2: ['200'] }])
+  assert.deepEqual(events.ends, [[1, runB]])
+})
+
+test('leaving during camera recovery cancels it and a late error cannot stop A2', async t => {
+  const ui = await localStream(t)
+  const { api, events, settle, view, button } = ui
+  const opening = deferred()
+  api.connect = () => opening.promise
+  const recovery = disconnect(ui)()
+  await settle()
+  assert.equal(events.streams, 2)
+  replacedInOtherTab(ui)
+  await settle()
+  api.connect = undefined
+  button('Подключиться').onClick()
+  await settle()
+  const releases = events.releases
+  opening.reject(new Error('cancelled'))
+  await recovery
+  await settle()
+  assert.equal(events.releases, releases)
+  assert.equal(events.streams, 3)
+  assert.deepEqual(events.alerts, [])
+  assert.equal(view.camera().getRunId(), runB)
+  assert.equal(button(endLecture).disabled, false)
+})
+
+test('replaced A1 with a lost stop response cannot block A2 or a later stop', async t => {
+  const ui = await localStream(t)
+  const { api, button, events, settle, view } = ui
+  const end = api.end
+  api.end = () => { throw new Error('lost') }
+  await button(endLecture).onClick()
+  await settle()
+  assert.ok(button('Повторить остановку'))
+  api.end = end
+  replacedInOtherTab(ui)
+  const read = api.read
+  const gate = deferred()
+  api.read = (id, run) => run === runA ? gate.promise : read(id, run)
+  await settle()
+  assert.equal(button('Подключиться').disabled, false)
+  button('Подключиться').onClick()
+  await settle()
+  assert.equal(view.camera().getRunId(), runB)
+  await button(endLecture).onClick()
+  await settle()
+  assert.deepEqual(events.ends, [[1, runA], [1, runB]])
+  const pending = button(summaryCsv).onClick()
+  const earlier = events.saved.at(-1)
+  assert.equal(earlier.run, runA)
+  ui.back()
+  ui.card(2, 'Открыть')
+  await settle()
+  await button('Повторить остановку').onClick()
+  await settle()
+  assert.ok(earlier.signal.aborted)
+  gate.resolve(read(1, runA))
+  await pending
+  assert.deepEqual(events.files, [])
+  await button(summaryCsv).onClick()
+  assert.deepEqual(events.files, [{ 1: ['100', '150'], 2: ['200'] }])
+})
+
+test('denial before the socket reports its disconnect cancels automatic recovery but preserves A1', async t => {
+  const ui = await localStream(t)
+  const { card, back, events, button, settle, view } = ui
+  back()
+  denyResume(ui)
+  card(1, 'Открыть')
+  await settle()
+  assert.equal(events.releases, 1)
+  assert.equal(events.streams, 1)
+  assert.equal(view.camera().getRunId(), runA)
+  assert.equal(view.camera().disabled, true)
+  assert.equal(button(endLecture).disabled, false)
+  assert.deepEqual(events.ends, [])
+})

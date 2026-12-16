@@ -54,7 +54,7 @@ function waitForVideoFrame(video: HTMLVideoElement, track: MediaStreamTrack): Pr
   })
 }
 
-export default function useCamera() {
+export default function useCamera(autoOpen = true) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const verifiedStreamRef = useRef<MediaStream | null>(null)
@@ -192,16 +192,19 @@ export default function useCamera() {
     return promise
   }, [closeStream])
 
-  const ensurePermissionAndList = async () => {
+  const ensurePermissionAndList = useCallback(async () => {
+    const requestId = openRequestRef.current
     try {
       if (!navigator.mediaDevices) throw new Error('Media devices not available')
       const initialDevices = await navigator.mediaDevices.enumerateDevices()
+      if (requestId !== openRequestRef.current) return []
       const hasLabels = initialDevices.some(device => device.kind === 'videoinput' && device.label)
       if (!hasLabels) {
         const tempStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
         stopTracks(tempStream)
       }
       const updatedDevices = await navigator.mediaDevices.enumerateDevices()
+      if (requestId !== openRequestRef.current) return []
       const videoDevices = updatedDevices.filter(device => device.kind === 'videoinput')
       setDevices(videoDevices)
       setActiveDeviceId(current =>
@@ -209,12 +212,17 @@ export default function useCamera() {
       )
       return videoDevices
     } catch (err) {
+      if (requestId !== openRequestRef.current) return []
       setError(`Требуется разрешение на использование камеры: ${err}`)
       throw err
     }
-  }
+  }, [])
 
-  // Получаем список устройств и разрешение, затем открываем выбранную камеру.
+  // Enumerating devices must not request permission on a page recovering a stop.
+  const allowPermission = useRef(autoOpen)
+  useEffect(() => {
+    allowPermission.current = autoOpen
+  }, [autoOpen])
   useEffect(() => {
     let mounted = true
     const refreshDevices = async () => {
@@ -228,7 +236,7 @@ export default function useCamera() {
         if (!mounted) return
         setDevices(videoDevices)
         if (!videoDevices.some(device => device.label)) {
-          await ensurePermissionAndList()
+          if (allowPermission.current) await ensurePermissionAndList()
         } else {
           setActiveDeviceId(current =>
             videoDevices.some(device => device.deviceId === current) ? current : videoDevices[0].deviceId,
@@ -247,15 +255,15 @@ export default function useCamera() {
       closeStream()
       navigator.mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange)
     }
-  }, [closeStream])
+  }, [closeStream, ensurePermissionAndList])
 
   useEffect(() => {
-    if (!activeDeviceId) return
+    if (!autoOpen || !activeDeviceId) return
     openDevice(activeDeviceId).catch(err => {
       if (err instanceof Error && err.message === 'Открытие камеры отменено') return
       console.error('Failed to open device:', err)
     })
-  }, [activeDeviceId, openDevice])
+  }, [activeDeviceId, autoOpen, openDevice])
 
   return {
     videoRef,

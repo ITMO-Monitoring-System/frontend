@@ -28,6 +28,7 @@ type Props = {
   onDeviceSelect?: () => void
   active?: boolean
   showControls?: boolean
+  autoPreview?: boolean
   disabled?: boolean
 }
 
@@ -56,13 +57,14 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   onDeviceSelect,
   active,
   showControls = true,
+  autoPreview = true,
   disabled = false,
 }, ref) {
   const {
     videoRef, devices, activeDeviceId, setActiveDeviceId, cameraMode,
     openDevice, closeStream, ensurePermissionAndList,
     error: cameraError, getCurrentStream,
-  } = useCamera()
+  } = useCamera(autoPreview)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const socketSourceRef = useRef<MediaStream | null>(null)
   const measuredSessionsRef = useRef(new WeakSet<AbortSignal>())
@@ -73,8 +75,14 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   const running = connectionState === 'sending'
   const connecting = connectionState === 'connecting'
 
+  const preparation = useRef(0)
   const prepareCamera = useCallback(async (preferredLabel?: string) => {
+    const generation = preparation.current
     let deviceId = activeDeviceId || devices[0]?.deviceId
+    if (!deviceId) {
+      const permitted = await ensurePermissionAndList()
+      deviceId = permitted[0]?.deviceId
+    }
     if (preferredLabel) {
       const available = await navigator.mediaDevices?.enumerateDevices().catch(() => devices)
       const matching = (available ?? devices).filter(
@@ -86,10 +94,12 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
       deviceId = matching[0].deviceId
     }
     if (!deviceId) throw new Error('Нет доступных камер')
+    if (generation !== preparation.current) throw new Error('Открытие камеры отменено')
     await openDevice(deviceId)
+    if (generation !== preparation.current) throw new Error('Открытие камеры отменено')
     if (deviceId !== activeDeviceId) setActiveDeviceId(deviceId)
     setLocalError('')
-  }, [activeDeviceId, devices, openDevice, setActiveDeviceId])
+  }, [activeDeviceId, devices, ensurePermissionAndList, openDevice, setActiveDeviceId])
 
   const captureFrame = useCallback(async (socket: WebSocket, signal: AbortSignal, stats: CameraCaptureStats, timing: CameraFrameTiming) => {
     stats.capture_calls++
@@ -247,14 +257,19 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     },
   }))
 
+  const stopCamera = useCallback(() => {
+    preparation.current++
+    controller.stop()
+    closeStream(false)
+  }, [controller, closeStream])
+
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      controller.stop()
-      closeStream()
+      stopCamera()
     }
-  }, [controller, closeStream])
+  }, [stopCamera])
 
   useEffect(() => {
     const stream = cameraMode ? getCurrentStream() : null
@@ -273,9 +288,9 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   useImperativeHandle(ref, () => ({
     prepare: prepareCamera,
     start: () => { setLocalError(''); return controller.start() },
-    stop: () => controller.stop(),
+    stop: stopCamera,
     isRunning: () => controller.isRunning(),
-  }), [controller, prepareCamera])
+  }), [controller, prepareCamera, stopCamera])
 
   const handleDeviceChange = (deviceId: string) => {
     onDeviceSelect?.()
@@ -294,12 +309,15 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   const handleStopClick = () => { controller.stop(); setLocalError('') }
 
   const handleRequestPermission = async () => {
+    const generation = preparation.current
     try {
       const available = await ensurePermissionAndList()
       const deviceId = available.find(device => device.deviceId === activeDeviceId)?.deviceId || available[0]?.deviceId
+      if (generation !== preparation.current) return
       if (deviceId) await openDevice(deviceId)
-      setLocalError('')
+      if (generation === preparation.current) setLocalError('')
     } catch (error) {
+      if (generation !== preparation.current) return
       setLocalError(`Ошибка камеры: ${error instanceof Error ? error.message : String(error)}`)
     }
   }

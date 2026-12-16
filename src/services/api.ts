@@ -444,6 +444,7 @@ export const getRunObservations = (lectureId: number, runId: string, signal?: Ab
     lecture_id: number;
     run_id: string;
     state: 'running' | 'completed' | 'interrupted';
+    rejected_count?: number;
     observations: RunObservation[];
   }>(`/api/visits/teacher/lectures/${lectureId}/runs/${encodeURIComponent(runId)}/observations`, {
     signal,

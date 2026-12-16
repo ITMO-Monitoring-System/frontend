@@ -6,7 +6,7 @@ import './lecture.css'
 import LectureWorkspace, { LectureAttendanceItem, LectureVideoPlaceholder } from './LectureWorkspace'
 import axios from 'axios'
 import { AuthTokenStorage } from '../services/authToken'
-import TeacherLectureList from './TeacherLectureList'
+import TeacherLectureList, { type StartIntent } from './TeacherLectureList'
 import LectureForm from './LectureForm'
 import { waitForLectureStatus } from '../utils/lectureStatusSync'
 import TeacherAnalyticsDialog from './TeacherAnalyticsDialog'
@@ -50,13 +50,12 @@ frameApi.interceptors.request.use((cfg: any) => {
   return cfg
 })
 
-const startLectureFrame = async (lectureId: number, body: any = { durable: true, auto_delete: false }) => {
-  return frameApi.post(`api/lectures/${encodeURIComponent(String(lectureId))}/start`, body)
-}
-
-const endLectureFrame = async (lectureId: number, body: any = { if_unused: false, if_empty: false }) => {
-  return frameApi.post<{ archive_error?: string | null }>(`api/lectures/${encodeURIComponent(String(lectureId))}/end`, body)
-}
+const startLectureFrame = (lectureId: number, expectedRunId: string | null, signal: AbortSignal) =>
+  frameApi.post<{ lecture_id: string | number; run_id: string; ok: boolean }>(
+    `api/lectures/${lectureId}/start`,
+    { durable: true, auto_delete: false, expected_run_id: expectedRunId },
+    { signal, timeout: 22_000 },
+  )
 
 function fmtMs(ms: number, format: 'display' | 'csv') {
   const [hours, minutes, seconds] = format === 'csv' ? ['h', 'm', 's'] : [' ч', ' мин', ' с']
@@ -84,6 +83,51 @@ type AttendanceObservation = Omit<AttendanceEntry, 'history'> & {
   runId: string | null
 }
 type LectureRun = { lectureId: number; runId: string | null }
+type RunIntent = StartIntent | { action: 'open'; preview?: boolean } | { action: 'retry'; runId: string }
+type Lookup = {
+  lectureId: number
+  request: AbortController
+  phase: 'checking' | 'unavailable' | 'ready'
+  preview: boolean
+  resumeDenied?: boolean
+}
+
+const isRunId = (id: unknown): id is string =>
+  typeof id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)
+
+type ServerRun = {
+  lecture_id: number
+  run_id: string | null
+  state: 'none' | 'running' | 'stopping' | 'cleanup_pending' | 'completed'
+  cleanup_pending: boolean
+  can_resume: boolean
+}
+
+async function getServerRun(id: number, signal: AbortSignal) {
+  const { data } = await frameApi.get<ServerRun>(`api/lectures/${id}/run-state`, { signal, timeout: 8000 })
+  if (data.lecture_id !== id || !['none', 'running', 'stopping', 'cleanup_pending', 'completed'].includes(data.state)
+    || (data.state === 'none' ? data.run_id !== null : !isRunId(data.run_id))
+    || (data.can_resume && data.state !== 'running')
+    || data.cleanup_pending !== (data.state === 'cleanup_pending') || typeof data.can_resume !== 'boolean') {
+    throw new Error('Состояние запуска не подтверждено')
+  }
+  return data
+}
+
+function rejectedWarning(n: number) {
+  return n > 0 ? `Отклонено результатов распознавания: ${n}. По ним посещения не добавлены.` : ''
+}
+
+
+const STOP_REQUEST_TIMEOUT_MS = 22_000
+const FINAL_OBSERVATIONS_TIMEOUT_MS = 15_000
+const stopRetryMessage = 'Не удалось подтвердить сохранение последних отметок. Повторите остановку лекции.'
+
+const endLectureFrame = (run: LectureRun) => frameApi.post<{ archive_error?: string | null; run_id?: string; lecture_id?: string | number }>(
+  `api/lectures/${encodeURIComponent(String(run.lectureId))}/end`,
+  { if_unused: false, if_empty: false, run_id: run.runId },
+  { timeout: STOP_REQUEST_TIMEOUT_MS },
+)
 
 const sessionLabels = {
   idle: 'Ожидание', starting: 'Подключение', running: 'Идёт', stopping: 'Остановка',
@@ -131,7 +175,9 @@ function mergeAttendance(previous: Record<string, AttendanceEntry>, observations
 }
 
 function savedObservation(run: LectureRun, item: RunObservation) {
-  if (item.lecture_id !== run.lectureId || item.run_id !== run.runId) return null
+  if (item.lecture_id !== run.lectureId || item.run_id !== run.runId) {
+    throw new Error('Сервер вернул наблюдение другого запуска')
+  }
   return toObservation(run, Date.parse(item.observed_at), { user: item.user, group: item.group ?? undefined })
 }
 
@@ -239,7 +285,7 @@ export default function LectureView() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const eventsSocketRef = useRef<WebSocket | null>(null)
   const cameraSenderRef = useRef<CameraSenderHandle | null>(null)
-  const sessionActionRef = useRef<'starting' | 'retrying' | 'stopping' | null>(null)
+  const sessionActionRef = useRef<AbortController | 'retrying' | 'stopping' | null>(null)
   const mountedRef = useRef(false)
 
   const [hasFrame, setHasFrame] = useState<boolean>(false)
@@ -266,13 +312,19 @@ export default function LectureView() {
   const status = preparingId === null ? runStatus : 'starting'
   const [stopError, setStopError] = useState('')
   const [archiveWarning, setArchiveWarning] = useState('')
+  const [rejectionWarning, setRejectionWarning] = useState('')
+  const [lookup, setLookup] = useState<Lookup | null>(null)
+  const deferredLookup = useRef<(() => void) | null>(null)
+  const [remoteRun, setRemoteRun] = useState<ServerRun | null>(null)
+  const lookupRequest = useRef<AbortController | null>(null)
   // Keep the most recent session while browsing other lectures, including during final reconciliation.
   const [session, setSession] = useState<{ lectureId: number; active: boolean } | null>(null)
   const activeLectureId = session?.active ? session.lectureId : null
   const currentLectureId = useRef<number | null>(null)
   const currentRunId = useRef<string | null>(null)
   const lastStoppedRunRef = useRef<LectureRun | null>(null)
-  const stoppedRunsRef = useRef(new Map<string, LectureRun>())
+  const pendingStopRef = useRef<LectureRun | null>(null)
+  const summaryRunsRef = useRef(new Map<string, LectureRun>())
   const lastFrameTimestamp = useRef<number | null>(null)
   const [lastFrameReceivedAt, setLastFrameReceivedAt] = useState<number | null>(null)
   const [now, setNow] = useState(Date.now)
@@ -299,6 +351,7 @@ export default function LectureView() {
   const teacherIsu = String(user?.isu ?? user?.id ?? '')
   const [showAnalyticsModal, setShowAnalyticsModal] = useState(false)
   const sessionExport = useRef<AbortController | null>(null)
+  const lecturesExport = useRef<AbortController | null>(null)
 
   useLayoutEffect(() => {
     const page = pageRef.current
@@ -331,6 +384,7 @@ export default function LectureView() {
   const subscriptionSequence = useRef(0)
   const observationSync = useRef<AbortController | null>(null)
   const observationTimer = useRef<number | null>(null)
+  const observationDeadline = useRef<number | null>(null)
 
   // rAF-throttle WS-сообщений посещаемости: при 10-50 событий/сек React делал бы
   // столько же re-render-ов таблицы. Аккумулируем в буферы, флашим раз в кадр (~16мс).
@@ -343,6 +397,8 @@ export default function LectureView() {
     observationSync.current = null
     if (observationTimer.current !== null) window.clearTimeout(observationTimer.current)
     observationTimer.current = null
+    if (observationDeadline.current !== null) window.clearTimeout(observationDeadline.current)
+    observationDeadline.current = null
   }, [])
 
   const closeEventsWs = useCallback(() => {
@@ -410,8 +466,12 @@ export default function LectureView() {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      lookupRequest.current?.abort()
+      deferredLookup.current = null
+      sessionExport.current?.abort()
       clearLocalFaces()
       closeEventsWs()
+      lecturesExport.current?.abort()
       if (rafIdRef.current !== null) { window.cancelAnimationFrame(rafIdRef.current); rafIdRef.current = null }
     }
   }, [closeEventsWs, clearLocalFaces])
@@ -649,6 +709,11 @@ export default function LectureView() {
     return mountedRef.current && tracked?.lectureId === run.lectureId && tracked.runId === run.runId
   }
 
+  // Keep only the identity. Summary export independently verifies completion and reads final data.
+  const rememberForSummary = (run: LectureRun) => {
+    if (run.runId) summaryRunsRef.current.set(`${run.lectureId}:${run.runId}`, run)
+  }
+
   const flushPending = () => {
     rafIdRef.current = null
     const detections = pendingDetectionsRef.current
@@ -678,7 +743,7 @@ export default function LectureView() {
   }
 
   const readSaved = async (run: LectureRun, signal?: AbortSignal) => {
-    if (run.runId === null) return { observations: [], state: null }
+    if (run.runId === null) return { observations: [], state: null, rejected: 0 }
     const { data } = await getRunObservations(run.lectureId, run.runId, signal)
     if (data.lecture_id !== run.lectureId || data.run_id !== run.runId) {
       throw new Error('Сервер вернул данные другого запуска')
@@ -687,7 +752,16 @@ export default function LectureView() {
       const observation = savedObservation(run, item)
       return observation ? [observation] : []
     })
-    return { observations, state: data.state }
+    return { observations, state: data.state, rejected: data.rejected_count ?? 0 }
+  }
+
+  // A stop belongs to its run even after navigation. Only the latest workspace may
+  // take over the shared camera and attendance state once that stop has settled.
+  const resumeLookup = () => {
+    if (sessionActionRef.current || (pendingStopRef.current && observationSync.current)) return
+    const resume = deferredLookup.current
+    deferredLookup.current = null
+    resume?.()
   }
 
   const reconcileObservations = (run: LectureRun, waitForCompletion = false) => {
@@ -695,20 +769,43 @@ export default function LectureView() {
     if (run.runId === null) return
     const controller = new AbortController()
     observationSync.current = controller
+    const failFinalization = (state: 'error' | 'interrupted') => {
+      if (controller.signal.aborted || pendingStopRef.current !== run || !isTrackedRun(run)) return
+      cancelObservationSync()
+      setRunStatus(state)
+      setStopError(stopRetryMessage)
+      resumeLookup()
+    }
+    if (waitForCompletion) {
+      observationDeadline.current = window.setTimeout(
+        () => failFinalization('error'), FINAL_OBSERVATIONS_TIMEOUT_MS,
+      )
+    }
     const refresh = async () => {
       observationTimer.current = null
       if (controller.signal.aborted || !isTrackedRun(run)) return
       try {
-        const { observations, state } = await readSaved(run, controller.signal)
+        const { observations, state, rejected } = await readSaved(run, controller.signal)
         if (controller.signal.aborted || !isTrackedRun(run)) return
-        pendingUpsertsRef.current = pendingUpsertsRef.current.concat(observations)
-        scheduleFlush()
-        if (!waitForCompletion) return
-        if (state === 'completed' || state === 'interrupted') {
-          setRunStatus(previous => {
-            if (previous !== 'finalizing') return previous
-            return state === 'completed' ? 'stopped' : 'interrupted'
-          })
+        if (!waitForCompletion) {
+          pendingUpsertsRef.current = pendingUpsertsRef.current.concat(observations)
+          scheduleFlush()
+          return
+        }
+        if (state === 'completed' && pendingStopRef.current === run) {
+          cancelObservationSync()
+          pendingUpsertsRef.current = []
+          rememberForSummary(run)
+          pendingStopRef.current = null
+          setAttendance(mergeAttendance({}, observations))
+          setRejectionWarning(rejectedWarning(rejected))
+          setRunStatus('stopped')
+          void synchronizeLectureStatus(run.lectureId, 'completed')
+          resumeLookup()
+          return
+        }
+        if (state === 'interrupted') {
+          failFinalization('interrupted')
           return
         }
       } catch {
@@ -957,13 +1054,146 @@ export default function LectureView() {
   const getLectureId = useCallback(() => currentLectureId.current, [])
   const getRunId = useCallback(() => currentRunId.current, [])
 
-  const startSession = async (lectureId = selectedLectureId) => {
-    if (sessionActionRef.current || currentLectureId.current !== null) return
-    if (lectureId === '') {
-      alert('Выберите лекцию из списка или создайте новую')
+  const isCurrent = (request: AbortController) =>
+    mountedRef.current && lookupRequest.current === request && !request.signal.aborted
+
+  const cancelLookup = () => {
+    if (sessionActionRef.current === 'retrying') {
+      cameraSenderRef.current?.stop()
+      sessionActionRef.current = null
+      setRunStatus('error')
+    }
+    if (lookupRequest.current && sessionActionRef.current === lookupRequest.current && currentLectureId.current === null) {
+      // A permission prompt can stay open indefinitely. It must not keep the next card busy.
+      sessionActionRef.current = null
+      setStartAttempt(null)
+    }
+    lookupRequest.current?.abort()
+    lookupRequest.current = null
+    deferredLookup.current = null
+    sessionExport.current?.abort()
+    lecturesExport.current?.abort()
+  }
+
+  const checkRun = async (lectureId: number, intent: RunIntent) => {
+    cancelLookup()
+    const request = new AbortController()
+    lookupRequest.current = request
+    const update = (phase: Lookup['phase'], preview = false) => {
+      if (isCurrent(request)) setLookup({ lectureId, request, phase, preview })
+    }
+    update('checking')
+    setRemoteRun(null)
+    if (sessionActionRef.current || (pendingStopRef.current && observationSync.current)) {
+      // Navigation remains available. A deferred check never replays a start command.
+      deferredLookup.current = () => {
+        if (isCurrent(request)) void checkRun(lectureId, { action: 'open' })
+      }
       return
     }
-    sessionActionRef.current = 'starting'
+
+    let server: ServerRun
+    try {
+      server = await getServerRun(lectureId, request.signal)
+    } catch {
+      update('unavailable')
+      return
+    }
+    if (!isCurrent(request)) return
+    const tracked = trackedRun()
+    const same = tracked?.lectureId === lectureId && tracked.runId === server.run_id
+    const pending = pendingStopRef.current
+    if (tracked && tracked.lectureId !== lectureId && (pending || currentLectureId.current !== null)) {
+      // A failed stop remains attached to its original card, including its retry.
+      update('ready')
+      return
+    }
+    if (same && server.state === 'running' && currentLectureId.current !== null) {
+      if (!server.can_resume) {
+        // A denial can arrive before the socket closes. Cancel its automatic retries too.
+        cameraSenderRef.current?.stop()
+        setLookup({ lectureId, request, phase: 'ready', preview: false, resumeDenied: true })
+        return
+      }
+      update('ready')
+      if (intent.action === 'retry' && intent.runId === server.run_id && !pending) {
+        await reconnectVideo(lectureId, request)
+      }
+      return
+    }
+    const alreadyFinalized = same && !pending && currentLectureId.current === null
+    if (pending && !same && server.run_id === null) {
+      // With no replacement run, preserve the pending stop until its result is confirmed.
+      try {
+        const { state } = await readSaved(pending, request.signal)
+        if (!isCurrent(request)) return
+        if (state !== 'completed' || !pending.runId) throw new Error(stopRetryMessage)
+      } catch {
+        update('unavailable')
+        return
+      }
+    }
+    if (tracked?.lectureId === lectureId && (currentLectureId.current !== null || pending)) {
+      // A different tab can stop this run and start the next without a local /end.
+      if (!same) rememberForSummary(tracked)
+      subscriptionsRef.current.delete(lectureId)
+      closeEventsWs()
+      currentLectureId.current = null
+      currentRunId.current = null
+      pendingStopRef.current = null
+      cameraSenderRef.current?.stop()
+      setSession(null)
+      setStopError('')
+      setRunStatus('idle')
+    }
+
+    const join = intent.action === 'join' && server.state === 'running' && server.can_resume
+      && (intent.runId === null || intent.runId === server.run_id)
+    const create = intent.action === 'create' && (server.state === 'none' || server.state === 'completed')
+    if (!pending && (join || create)) {
+      update('ready')
+      await startSession(lectureId, join ? server.run_id : null, request)
+      return
+    }
+
+    update('ready', intent.action === 'open' && !!intent.preview && server.state === 'none')
+    if (intent.action !== 'open') void loadTeacherLectures()
+    if (server.state === 'none' || server.state === 'running') {
+      if (tracked?.lectureId === lectureId) {
+        setSession(null)
+        lastStoppedRunRef.current = null
+      }
+      if (server.state === 'running') setRemoteRun(server)
+      return
+    }
+    if (alreadyFinalized && server.state === 'completed') return
+    // Restore a detached run without a video socket, /start, or a call to getUserMedia.
+    const run = { lectureId, runId: server.run_id }
+    lastStoppedRunRef.current = run
+    pendingStopRef.current = run
+    pendingUpsertsRef.current = []
+    setStartAttempt(null)
+    setSession({ lectureId, active: false })
+    setAttendance({})
+    setArchiveWarning('')
+    setRejectionWarning('')
+    if (server.state === 'completed') {
+      setStopError('')
+      setRunStatus('finalizing')
+      reconcileObservations(run, true)
+    } else {
+      setRunStatus('error')
+      setStopError(server.cleanup_pending
+        ? 'Отметки сохранены. Повторите остановку для завершения очистки и закрытия архива.'
+        : 'Остановка ещё не подтверждена. Повторите остановку лекции.')
+    }
+  }
+
+  const startSession = async (lectureId: number, expectedRunId: string | null, request: AbortController) => {
+    if (sessionActionRef.current || currentLectureId.current !== null || pendingStopRef.current) return
+    sessionActionRef.current = request
+    let submitted = false
+    let recheck = false
     let startedLectureId: number | null = null
     try {
       setStartAttempt({ lectureId, status: 'starting' })
@@ -973,16 +1203,19 @@ export default function LectureView() {
         ? undefined
         : lectures.find(lecture => lecture.id === lectureId)?.camera
       await sender.prepare(preferredCamera)
-      if (!mountedRef.current) return
-      const res = await startLectureFrame(lectureId, { durable: true, auto_delete: false })
-      if (!mountedRef.current) return
-      const returnedRaw = res?.data?.lecture_id ?? res?.data?.lectureId ?? lectureId
-      const returnedNum = Number(returnedRaw)
-      const finalId = Number.isFinite(returnedNum) ? returnedNum : lectureId
+      if (!isCurrent(request)) return
+      submitted = true
+      const { data } = await startLectureFrame(lectureId, expectedRunId, request.signal)
+      if (!isCurrent(request)) return
+      if ((data.lecture_id !== lectureId && data.lecture_id !== String(lectureId))
+        || data.ok !== true || !isRunId(data.run_id) || (expectedRunId && data.run_id !== expectedRunId)) {
+        throw new Error('Сервер вернул другой запуск')
+      }
+      const finalId = lectureId
       startedLectureId = finalId
       cancelObservationSync()
       currentLectureId.current = finalId
-      currentRunId.current = res?.data?.run_id ?? null
+      currentRunId.current = data.run_id
       pendingUpsertsRef.current = []
       pendingDetectionsRef.current = null
       lastFrameTimestamp.current = null
@@ -993,6 +1226,8 @@ export default function LectureView() {
       setRunStatus('starting')
       setStopError('')
       setArchiveWarning('')
+      setRejectionWarning('')
+      setRemoteRun(null)
       setSession({ lectureId: finalId, active: true })
       lastStoppedRunRef.current = null
 
@@ -1006,24 +1241,33 @@ export default function LectureView() {
       if (!sender.isRunning()) throw new Error('Видеопоток прервался при запуске')
       setRunStatus('running')
     } catch (err: unknown) {
+      if (!isCurrent(request) && startedLectureId === null) return
       if (!mountedRef.current) return
       cameraSenderRef.current?.stop()
-      setStartAttempt(startedLectureId === null ? { lectureId, status: 'error' } : null)
+      setStartAttempt(startedLectureId === null && !submitted ? { lectureId, status: 'error' } : null)
       if (startedLectureId !== null) {
         subscriptionsRef.current.delete(startedLectureId)
         closeEventsWs()
         setRunStatus('error')
+      } else if (submitted) {
+        recheck = axios.isAxiosError(err) && err.response?.status === 409
+        if (!recheck) setLookup({ lectureId, request, phase: 'unavailable', preview: false })
+        return
       }
       alert((startedLectureId === null ? 'Не удалось запустить лекцию: ' : 'Не удалось запустить видеопоток: ') + lectureErrorMessage(err) +
         (startedLectureId !== null ? '. Нажмите «Подключить видео повторно» или «Остановить лекцию».' : ''))
     } finally {
-      sessionActionRef.current = null
+      if (sessionActionRef.current === request) {
+        sessionActionRef.current = null
+        if (recheck && isCurrent(request)) void checkRun(lectureId, { action: 'open' })
+        else resumeLookup()
+      }
     }
   }
 
-  const retryVideo = async () => {
-    const lectureId = currentLectureId.current
-    if (lectureId === null || sessionActionRef.current) return
+  const currentLookup = () => !catalogOpen && lookup?.lectureId === selectedLectureId && isCurrent(lookup.request)
+  const ready = () => currentLookup() && lookup?.phase === 'ready'
+  const reconnectVideo = async (lectureId: number, request: AbortController) => {
     sessionActionRef.current = 'retrying'
     setRunStatus('starting')
     try {
@@ -1031,92 +1275,124 @@ export default function LectureView() {
       if (!sender) throw new Error('Камера ещё не готова к запуску')
       sendSubscribe(lectureId)
       await sender.start()
+      if (!isCurrent(request)) return
       if (!sender.isRunning()) throw new Error('Видеопоток прервался при подключении')
-      if (mountedRef.current) setRunStatus('running')
+      setRunStatus('running')
     } catch (err: unknown) {
-      if (!mountedRef.current) return
+      if (!isCurrent(request)) return
       cameraSenderRef.current?.stop()
       setRunStatus('error')
       alert('Не удалось подключить видео: ' + lectureErrorMessage(err))
     } finally {
-      sessionActionRef.current = null
+      if (isCurrent(request)) {
+        sessionActionRef.current = null
+        resumeLookup()
+      }
     }
   }
 
-  const stopSession = async () => {
-    if (sessionActionRef.current) return
+  const stopSession = async (displayed: LectureRun | null, remote = false) => {
+    if (!ready() || sessionActionRef.current || !displayed || displayed.lectureId !== selectedLectureId) return
+    if (remote) {
+      if (pendingStopRef.current || currentLectureId.current !== null || displayed.runId !== remoteRun?.run_id) return
+      lastStoppedRunRef.current = displayed
+      pendingStopRef.current = displayed
+      setRemoteRun(null)
+      setSession({ lectureId: displayed.lectureId, active: false })
+      setAttendance({})
+      setArchiveWarning('')
+      setRejectionWarning('')
+    }
+    const pending = pendingStopRef.current
+    if (pending ? observationSync.current !== null : currentLectureId.current === null) return
+    const run = pending ?? trackedRun()
+    if (!run || run.lectureId !== selectedLectureId || run.runId !== displayed.runId || !isTrackedRun(run)) return
+    pendingStopRef.current = run
     sessionActionRef.current = 'stopping'
+    sessionExport.current?.abort()
+    lecturesExport.current?.abort()
     setStopError('')
     statusSync.current?.abort()
-    const lid = currentLectureId.current
     setRunStatus('stopping')
     try {
-      const presentIds = new Set(Object.keys(attendance))
-      for (const observation of pendingUpsertsRef.current) {
-        if (observation.lectureId === lid && observation.runId === currentRunId.current) {
+      cameraSenderRef.current?.stop()
+      sendUnsubscribe(run.lectureId)
+      closeEventsWs()
+      const { data } = await endLectureFrame(run)
+      if ((data.run_id !== undefined && data.run_id !== run.runId)
+        || (data.lecture_id !== undefined && Number(data.lecture_id) !== run.lectureId)) {
+        throw new Error('Сервер подтвердил другой запуск')
+      }
+      if (!isTrackedRun(run)) return
+      setArchiveWarning(data.archive_error ? 'Не удалось завершить архивацию лекции.' : '')
+      lastStoppedRunRef.current = run
+      currentLectureId.current = null
+      currentRunId.current = null
+      setSession({ lectureId: run.lectureId, active: false })
+      if (run.runId === null) {
+        const presentIds = sessionAttendanceRef.current[run.lectureId] ??= new Set<string>()
+        for (const isu of Object.keys(attendance)) presentIds.add(isu)
+        for (const observation of pendingUpsertsRef.current.filter(isTrackedRun)) {
           presentIds.add(observation.isu)
           if (observation.name) usersByIdRef.current[observation.isu] = observation.name
         }
-      }
-
-      // Stop CameraSender (closes its WebSocket)
-      cameraSenderRef.current?.stop()
-
-      if (lid !== null) sendUnsubscribe(lid)
-      closeEventsWs()
-      if (lid !== null) {
-        const run = { lectureId: lid, runId: currentRunId.current }
-        const { data } = await endLectureFrame(lid, { if_unused: false, if_empty: false, run_id: run.runId })
-        if (data.archive_error) setArchiveWarning('Не удалось завершить архивацию лекции.')
-        const lectureAttendance = sessionAttendanceRef.current[lid] ?? new Set<string>()
-        for (const isu of presentIds) lectureAttendance.add(isu)
-        sessionAttendanceRef.current[lid] = lectureAttendance
-        lastStoppedRunRef.current = run
-        if (run.runId !== null) stoppedRunsRef.current.set(run.runId, run)
-        currentLectureId.current = null
-        currentRunId.current = null
-        setSession({ lectureId: lid, active: false })
-        setRunStatus(run.runId === null ? 'stopped' : 'finalizing')
-        reconcileObservations(run, true)
-      } else {
+        pendingStopRef.current = null
         setRunStatus('stopped')
+        void synchronizeLectureStatus(run.lectureId, 'completed')
+      } else {
+        setRunStatus('finalizing')
+        reconcileObservations(run, true)
       }
-      if (lid !== null) void synchronizeLectureStatus(lid, 'completed')
     } catch (err: unknown) {
+      if (!isTrackedRun(run)) return
       setRunStatus('error')
       setStopError(String(lectureErrorMessage(err)))
-    }
-    finally {
+    } finally {
       sessionActionRef.current = null
-      setDetections([])
-      clearLocalFaces()
-      lastFrameTimestamp.current = null
-      setLastFrameReceivedAt(null)
-      if (videoRef.current) videoRef.current.srcObject = null
-      setHasFrame(false)
+      if (isTrackedRun(run)) {
+        setDetections([])
+        clearLocalFaces()
+        lastFrameTimestamp.current = null
+        setLastFrameReceivedAt(null)
+        if (videoRef.current) videoRef.current.srcObject = null
+        setHasFrame(false)
+      }
+      resumeLookup()
     }
   }
 
   const showSession = session?.lectureId === selectedLectureId && preparingId === null
-  const exportBlocked = status === 'starting' || status === 'stopping' || status === 'finalizing' || Boolean(stopError)
+  const stopping = status === 'stopping' || status === 'finalizing' || Boolean(stopError)
+  const remote = remoteRun?.lecture_id === selectedLectureId ? remoteRun : null
+  const displayedRun = showSession ? trackedRun() : null
+  const resumeDenied = showSession && activeLectureId !== null && !stopping && lookup?.resumeDenied
+  const retryVideo = () => {
+    if (!ready() || resumeDenied || sessionActionRef.current || pendingStopRef.current ||
+      !displayedRun?.runId || displayedRun.lectureId !== currentLectureId.current || !isTrackedRun(displayedRun)) return
+    return checkRun(displayedRun.lectureId, { action: 'retry', runId: displayedRun.runId })
+  }
+  const canExport = () => ready() && !sessionActionRef.current && !pendingStopRef.current &&
+    currentLectureId.current === null && status !== 'starting' && !stopping && !remote
+  const exportBlocked = !canExport()
   const pendingExportMessage = 'Сервер ещё завершает запуск. Повторите выгрузку после завершения.'
 
   const exportCurrentSession = async () => {
     const run = trackedRun()
-    if (catalogOpen || exportBlocked || !run || run.lectureId !== selectedLectureId) return
+    if (!canExport() || !showSession || !run || run.lectureId !== selectedLectureId) return
     sessionExport.current?.abort()
     const controller = new AbortController()
     sessionExport.current = controller
-    const stillSelected = () => !controller.signal.aborted && isTrackedRun(run) && !sessionActionRef.current
+    const stillSelected = () => canExport() && !controller.signal.aborted && isTrackedRun(run)
     try {
       const { observations: saved, state } = await readSaved(run, controller.signal)
       if (!stillSelected()) return
-      if (run.runId && lastStoppedRunRef.current?.runId === run.runId && state === 'running') {
+      if (run.runId && lastStoppedRunRef.current?.runId === run.runId && state !== 'completed') {
         alert(pendingExportMessage)
         return
       }
-      const pending = pendingUpsertsRef.current.filter(isTrackedRun)
-      const entries = mergeAttendance(attendance, [...pending, ...saved])
+      const entries = run.runId && lastStoppedRunRef.current?.runId === run.runId
+        ? mergeAttendance({}, saved)
+        : mergeAttendance(attendance, [...pendingUpsertsRef.current.filter(isTrackedRun), ...saved])
       const arr = Object.values(entries).map(({ isu, name, history }) => ({
         id: isu, name: name ?? isu,
         totalMs: history.times.length === 1 ? null : history.totalMs,
@@ -1131,16 +1407,20 @@ export default function LectureView() {
   }
 
   const exportByLectures = async () => {
-    if (exportBlocked) return
+    if (!canExport()) return
+    lecturesExport.current?.abort()
+    const controller = new AbortController()
+    lecturesExport.current = controller
+    const stillSelected = () => canExport() && !controller.signal.aborted
     try {
       const sessions = Object.fromEntries(Object.entries(sessionAttendanceRef.current)
         .map(([id, students]) => [id, new Set(students)]))
       const names = { ...usersByIdRef.current }
-      const stoppedRuns = [...stoppedRunsRef.current.values()]
-      for (const run of stoppedRuns) {
-        const { observations: saved, state } = await readSaved(run)
-        if (state === 'running') {
-          if (mountedRef.current) alert(pendingExportMessage)
+      for (const run of summaryRunsRef.current.values()) {
+        const { observations: saved, state } = await readSaved(run, controller.signal)
+        if (!stillSelected()) return
+        if (state !== 'completed') {
+          alert(`Лекция №${run.lectureId}. ${pendingExportMessage}`)
           return
         }
         const students = sessions[run.lectureId] ??= new Set<string>()
@@ -1149,24 +1429,32 @@ export default function LectureView() {
           if (observation.name) names[observation.isu] = observation.name
         }
       }
-      if (mountedRef.current && sessionActionRef.current !== 'stopping' && stoppedRunsRef.current.size === stoppedRuns.length) {
+      if (stillSelected()) {
         exportSessionsToXlsx(sessions, names, 'attendance_by_lecture.csv')
       }
     } catch (error) {
-      if (mountedRef.current) alert('Не удалось получить наблюдения для выгрузки: ' + lectureErrorMessage(error))
+      if (stillSelected()) {
+        alert(`Не удалось получить наблюдения для сводки: ${lectureErrorMessage(error)}. Повторите выгрузку.`)
+      }
+    } finally {
+      if (lecturesExport.current === controller) lecturesExport.current = null
     }
   }
 
   const selected = lectures.find(l => l.id === selectedLectureId)
-  const busy = activeLectureId !== null || status === 'starting' || status === 'stopping'
+  const busy = activeLectureId !== null || status === 'starting' || stopping
   const visibleStatus = startAttempt?.lectureId === selectedLectureId
     ? startAttempt.status
-    : showSession ? runStatus : 'idle'
+    : showSession ? runStatus : remote?.can_resume ? 'running' : 'idle'
   const students = showSession ? Object.values(attendance) : []
-  const openLecture = (lecture: Lecture) => {
+  const otherPending = pendingStopRef.current && pendingStopRef.current.lectureId !== selectedLectureId
+    ? lectures.find(item => item.id === pendingStopRef.current?.lectureId) : null
+
+  const openLecture = (lecture: Lecture, intent: RunIntent) => {
     catalogReturn.current = { scrollY: window.scrollY, lectureId: lecture.id, trigger: document.activeElement }
     setSelectedLectureId(lecture.id)
     setCatalogOpen(false)
+    void checkRun(lecture.id, intent)
   }
 
   return (
@@ -1179,6 +1467,7 @@ export default function LectureView() {
         deleteError={deleteError}
         loading={loading}
         busy={busy || deletingId !== null}
+        canBrowseWhileBusy={stopping && deletingId === null}
         deletingId={deletingId}
         activeId={preparingId ?? activeLectureId}
         syncingId={syncingLectureId}
@@ -1186,17 +1475,17 @@ export default function LectureView() {
         onCreate={() => setForm({})}
         onEdit={lecture => setForm({ lecture })}
         onDelete={lecture => { void removeLecture(lecture) }}
-        onOpen={openLecture}
-        onStart={lecture => {
-          openLecture(lecture)
-          void startSession(lecture.id)
-        }}
+        onOpen={lecture => openLecture(lecture, { action: 'open', preview: true })}
+        onStart={openLecture}
       />
       <LectureWorkspace
         hidden={catalogOpen}
         lecture={selected}
         syncing={syncingLectureId === selected?.id}
         onBack={() => {
+          cancelLookup()
+          setLookup(null)
+          if (currentLectureId.current === null) cameraSenderRef.current?.stop()
           setCatalogOpen(true)
           void loadTeacherLectures()
         }}
@@ -1211,26 +1500,63 @@ export default function LectureView() {
             onStream={handleStream}
             onStateChange={handleCameraState}
             onDeviceSelect={() => setCameraOverrideFor(selected?.id ?? null)}
+            autoPreview={ready() && !!lookup?.preview && !remote && !showSession && !busy}
             showControls={false}
-            disabled={status === 'starting' || status === 'stopping'}
+            disabled={!ready() || resumeDenied || status === 'starting' || stopping}
           />
         }
         actions={<>
-          {activeLectureId === null ? (
-            <button
-              className="btn primary"
-              onClick={() => startSession()}
-              disabled={busy || !selected || syncingLectureId === selected.id}
-            >
-              {selected?.status === 'running' ? 'Подключиться' : 'Начать лекцию'}
-            </button>
-          ) : (
-            <button className="btn secondary" onClick={stopSession} disabled={status === 'starting' || status === 'stopping'}>
+          {otherPending && stopError && (
+            <p role="status">
+              Не удалось завершить лекцию «{otherPending.subject_name}».
+              <button className="btn secondary" onClick={() => openLecture(otherPending, { action: 'open' })}>
+                Вернуться к остановке
+              </button>
+            </p>
+          )}
+          {lookup?.phase === 'unavailable' && selectedLectureId !== '' ? (
+            <>
+              <p role="alert">Не удалось проверить запуск. Повторите проверку перед продолжением.</p>
+              <button className="btn secondary" onClick={() => currentLookup() && checkRun(selectedLectureId, { action: 'open' })}>Повторить проверку</button>
+            </>
+          ) : showSession && (activeLectureId !== null || stopping) ? (
+            <button className="btn secondary" onClick={() => stopSession(displayedRun)}
+              disabled={!ready() || status === 'starting' || status === 'stopping' || status === 'finalizing'}>
               {stopError ? 'Повторить остановку' : 'Остановить лекцию'}
             </button>
+          ) : (
+            <button
+              className="btn primary"
+              onClick={() => {
+                if (!ready() || busy || selectedLectureId === '' || syncingLectureId === selectedLectureId
+                  || pendingStopRef.current || sessionActionRef.current || remote?.can_resume === false) return
+                void checkRun(selectedLectureId, remote
+                  ? { action: 'join', runId: remote.run_id }
+                  : { action: 'create' })
+              }}
+              disabled={!ready() || busy || !selected || syncingLectureId === selected.id || remote?.can_resume === false}
+            >
+              {remote ? 'Подключиться' : 'Начать лекцию'}
+            </button>
           )}
-          {visibleStatus === 'error' && activeLectureId !== null && !stopError && (
-            <button className="btn primary" onClick={retryVideo}>Подключить видео повторно</button>
+          {lookup?.phase === 'checking' && <p role="status">Проверяем состояние запуска…</p>}
+          {remote && (
+            <>
+              <p role="status">{remote.can_resume
+                ? 'Лекция уже идёт. Можно подключиться или остановить её без камеры.'
+                : 'Съёмка прервана. Завершите текущий запуск перед новым.'}</p>
+              <button className="btn secondary" disabled={!ready() || busy}
+                onClick={() => stopSession({ lectureId: remote.lecture_id, runId: remote.run_id }, true)}>
+                Остановить лекцию
+              </button>
+            </>
+          )}
+          {showSession && rejectionWarning && <p role="alert">{rejectionWarning}</p>}
+          {resumeDenied && (
+            <p role="status">Съёмка прервана. Сервер не разрешает подключить видео повторно. Остановите лекцию.</p>
+          )}
+          {showSession && visibleStatus === 'error' && activeLectureId !== null && !stopError && !resumeDenied && (
+            <button className="btn primary" disabled={!ready()} onClick={retryVideo}>Подключить видео повторно</button>
           )}
           <div className="lecture-status">Статус: <strong>{sessionLabels[visibleStatus]}</strong></div>
           {showSession && (stopError || archiveWarning) && (
