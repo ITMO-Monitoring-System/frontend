@@ -1,9 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState, useContext, useCallback } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useContext, useCallback, useMemo, type ReactNode } from 'react'
 import { AuthContext } from '../contexts/AuthContext'
 import type { Detection, Lecture } from '../types'
-import { exportAttendanceToXlsx, exportSessionsToXlsx } from '../utils/exportXlsx'
+import { exportAttendanceToXlsx, exportSessionsToXlsx, type SessionDetail } from '../utils/exportXlsx'
 import './lecture.css'
-import LectureWorkspace, { LectureAttendanceItem, LectureVideoPlaceholder } from './LectureWorkspace'
+import LectureWorkspace, { LectureVideoPlaceholder } from './LectureWorkspace'
 import axios from 'axios'
 import { AuthTokenStorage } from '../services/authToken'
 import TeacherLectureList, { type StartIntent } from './TeacherLectureList'
@@ -13,10 +13,14 @@ import TeacherAnalyticsDialog from './TeacherAnalyticsDialog'
 import CameraSender from './CameraSender'
 import type { CameraSenderHandle, CameraShift, FaceTrack } from './CameraSender'
 import type { CameraFrameResult, CameraStreamState } from '../services/cameraStream'
-import { addObservation, presenceLabel } from '../utils/lecturePresence'
-import type { ObservationHistory } from '../utils/lecturePresence'
+import { isStreamHealthy } from '../utils/lecturePresence'
+import { formatPresence } from '../utils/attendance'
+import { formatSeen, timerLabel, siteZone } from '../utils/lectureTime'
+import { liveJournal, mergeAttendance, observationTime, type AttendanceEntry, type AttendanceObservation, type LectureJournal } from '../utils/journal'
+import { useLectureJournal } from '../hooks/useLectureJournal'
+import LectureJournalTable from './LectureJournalTable'
 import { lectureDraftKey } from '../utils/lectureForm'
-import { deleteLecture, getRunObservations, listLecturesByTeacher } from '../services/api'
+import { deleteLecture, getCompletedJournal, getRunObservations, listLecturesByTeacher } from '../services/api'
 import type { RunObservation } from '../services/api'
 
 const trimTrailingSlash = (value: string) => value.replace(/\/$/, '')
@@ -39,9 +43,9 @@ const lectureErrorMessage = (error: unknown) => {
   }
   return error instanceof Error ? error.message : String(error)
 }
-frameApi.interceptors.request.use((cfg: any) => {
+frameApi.interceptors.request.use((cfg) => {
   const token = AuthTokenStorage.get()
-  if (token) cfg.headers = { ...(cfg.headers || {}), Authorization: `Bearer ${token}` }
+  if (token) cfg.headers.set('Authorization', `Bearer ${token}`)
   if (cfg.data instanceof FormData) {
     if (cfg.headers) {
       delete cfg.headers['Content-Type']
@@ -57,39 +61,13 @@ const startLectureFrame = (lectureId: number, expectedRunId: string | null, sign
     { signal, timeout: 22_000 },
   )
 
-function fmtMs(ms: number, format: 'display' | 'csv') {
-  const [hours, minutes, seconds] = format === 'csv' ? ['h', 'm', 's'] : [' ч', ' мин', ' с']
-  const s = Math.max(0, Math.floor(ms / 1000)) || 0
-  const hh = Math.floor(s / 3600)
-  const mm = Math.floor((s % 3600) / 60)
-  const ss = s % 60
-  if (hh > 0) return `${hh}${hours} ${String(mm).padStart(2, '0')}${minutes}`
-  if (mm > 0) return `${mm}${minutes} ${String(ss).padStart(2, '0')}${seconds}`
-  return `${ss}${seconds}`
-}
-
-type AttendanceEntry = {
-  isu: string
-  name?: string
-  last_name?: string
-  patronymic?: string
-  group?: string
-  history: ObservationHistory
-}
-
-type AttendanceObservation = Omit<AttendanceEntry, 'history'> & {
-  observedAt: number
-  lectureId: number
-  runId: string | null
-}
 type LectureRun = { lectureId: number; runId: string | null }
-type RunIntent = StartIntent | { action: 'open'; preview?: boolean } | { action: 'retry'; runId: string }
+type RunIntent = StartIntent | { action: 'open' } | { action: 'retry'; runId: string }
 type Lookup = {
   lectureId: number
   request: AbortController
   phase: 'checking' | 'unavailable' | 'ready'
-  preview: boolean
-  resumeDenied?: boolean
+  resumeBlock?: 'archive_unavailable' | 'denied'
 }
 
 const isRunId = (id: unknown): id is string =>
@@ -101,6 +79,7 @@ type ServerRun = {
   state: 'none' | 'running' | 'stopping' | 'cleanup_pending' | 'completed'
   cleanup_pending: boolean
   can_resume: boolean
+  resume_block_reason?: 'archive_unavailable'
 }
 
 async function getServerRun(id: number, signal: AbortSignal) {
@@ -111,8 +90,13 @@ async function getServerRun(id: number, signal: AbortSignal) {
     || data.cleanup_pending !== (data.state === 'cleanup_pending') || typeof data.can_resume !== 'boolean') {
     throw new Error('Состояние запуска не подтверждено')
   }
-  return data
+  // Only an explicit, temporary block on a running lecture can preserve a live sender.
+  const resume_block_reason = data.state === 'running' && !data.can_resume
+    && data.resume_block_reason === 'archive_unavailable' ? data.resume_block_reason : undefined
+  return { ...data, resume_block_reason }
 }
+
+const archiveRetry = 'Архив лекции временно недоступен. Для повторной проверки нажмите «Обновить».'
 
 function rejectedWarning(n: number) {
   return n > 0 ? `Отклонено результатов распознавания: ${n}. По ним посещения не добавлены.` : ''
@@ -135,50 +119,23 @@ const sessionLabels = {
 }
 type SessionStatus = keyof typeof sessionLabels
 
-function emptyAttendanceMessage(status: SessionStatus, canJoin: boolean) {
-  switch (status) {
-    case 'starting': return 'Подключаем камеру и загружаем отметки.'
-    case 'running': return 'Здесь появятся студенты, которых распознает камера.'
-    case 'stopping':
-    case 'finalizing': return 'Проверяем последние отметки посещаемости.'
-    case 'stopped':
-    case 'interrupted': return 'Список этого запуска пуст.'
-    case 'error': return 'Проверьте подключение и повторите попытку.'
-    case 'idle': return canJoin
-      ? 'Подключитесь к лекции, чтобы увидеть отметки студентов.'
-      : 'Распознанные студенты появятся здесь после запуска лекции.'
-  }
-}
-
-function toObservation(run: LectureRun, observedAt: number, detection: Detection): AttendanceObservation | null {
+function toObservation(run: LectureRun, lastSeen: string, detection: Detection, requestId?: string): AttendanceObservation | null {
   const student = detection.user
-  const isu = String(student?.isu ?? detection.id ?? '')
-  if (!isu || !Number.isFinite(observedAt)) return null
+  const observedAt = observationTime(lastSeen)
+  const isu = student?.isu ?? (run.runId === null ? detection.id : undefined)
+  if (typeof isu !== 'string' || !isu || !Number.isFinite(observedAt)) return null
   const fullName = [student?.last_name, student?.name].filter(Boolean).join(' ')
   return {
-    ...run, observedAt, isu, name: fullName || detection.name, last_name: student?.last_name,
+    ...run, observedAt, lastSeen, isu, requestId, name: fullName || detection.name, last_name: student?.last_name,
     patronymic: student?.patronymic, group: detection.group ?? undefined,
   }
-}
-
-function mergeAttendance(previous: Record<string, AttendanceEntry>, observations: AttendanceObservation[]) {
-  const entries = { ...previous }
-  for (const { isu, name, last_name, patronymic, group, observedAt } of observations) {
-    const entry = entries[isu]
-    entries[isu] = {
-      isu, name: name || entry?.name, last_name: last_name ?? entry?.last_name,
-      patronymic: patronymic ?? entry?.patronymic, group: group ?? entry?.group,
-      history: addObservation(entry?.history ?? { times: [], totalMs: 0 }, observedAt),
-    }
-  }
-  return entries
 }
 
 function savedObservation(run: LectureRun, item: RunObservation) {
   if (item.lecture_id !== run.lectureId || item.run_id !== run.runId) {
     throw new Error('Сервер вернул наблюдение другого запуска')
   }
-  return toObservation(run, Date.parse(item.observed_at), { user: item.user, group: item.group ?? undefined })
+  return toObservation(run, item.observed_at, { user: item.user, group: item.group ?? undefined }, item.request_id ?? undefined)
 }
 
 const LOCAL_FACE_TTL_MS = 600
@@ -278,7 +235,7 @@ function overlayDuplicate(a: FaceTrack['bbox'], b: FaceTrack['bbox']): 'nested' 
   }
 }
 
-export default function LectureView() {
+export default function LectureView({ previewControls }: { previewControls?: ReactNode }) {
   const auth = useContext(AuthContext)
   const user = auth?.user ?? null
   const videoRef = useRef<HTMLVideoElement | null>(null)
@@ -327,7 +284,11 @@ export default function LectureView() {
   const summaryRunsRef = useRef(new Map<string, LectureRun>())
   const lastFrameTimestamp = useRef<number | null>(null)
   const [lastFrameReceivedAt, setLastFrameReceivedAt] = useState<number | null>(null)
-  const [now, setNow] = useState(Date.now)
+  const [reconciledRun, setReconciledRun] = useState<string | null>(null)
+  const [readError, setReadError] = useState(false)
+  const refreshAfterReconnect = useRef(false)
+  const idleTimer = useRef<number | null>(null)
+  const recoverySequence = useRef(0)
   const [eventsConnected, setEventsConnected] = useState(false)
   const sessionAttendanceRef = useRef<Record<number, Set<string>>>({})
   const usersByIdRef = useRef<Record<string, string>>({})
@@ -349,7 +310,7 @@ export default function LectureView() {
   const [syncingLectureId, setSyncingLectureId] = useState<number | null>(null)
   const [statusSyncError, setStatusSyncError] = useState('')
   const teacherIsu = String(user?.isu ?? user?.id ?? '')
-  const [showAnalyticsModal, setShowAnalyticsModal] = useState(false)
+  const [analytics, setAnalytics] = useState<{ lecture: Lecture; lectures: Lecture[]; runId?: string } | null>(null)
   const sessionExport = useRef<AbortController | null>(null)
   const lecturesExport = useRef<AbortController | null>(null)
 
@@ -380,14 +341,19 @@ export default function LectureView() {
 
   const subscriptionsRef = useRef<Set<number>>(new Set())
   const reconnectTimerRef = useRef<number | null>(null)
-  const subscriptionRef = useRef<{ id: string; run: LectureRun } | null>(null)
+  const subscriptionRef = useRef<{ id: string; run: LectureRun; confirmed?: boolean } | null>(null)
   const subscriptionSequence = useRef(0)
   const observationSync = useRef<AbortController | null>(null)
   const observationTimer = useRef<number | null>(null)
   const observationDeadline = useRef<number | null>(null)
 
-  // rAF-throttle WS-сообщений посещаемости: при 10-50 событий/сек React делал бы
-  // столько же re-render-ов таблицы. Аккумулируем в буферы, флашим раз в кадр (~16мс).
+  // Keep the entire timeline in a run-bound store. Even if animation frames are
+  // suspended, no more than one small batch waits to be merged into that store.
+  const stored = useRef<Record<string, AttendanceEntry>>({})
+  const replaceAttendance = (value: Record<string, AttendanceEntry>) => {
+    stored.current = value
+    setAttendance(value)
+  }
   const pendingDetectionsRef = useRef<Detection[] | null>(null)
   const pendingUpsertsRef = useRef<AttendanceObservation[]>([])
   const rafIdRef = useRef<number | null>(null)
@@ -409,6 +375,8 @@ export default function LectureView() {
       window.clearTimeout(reconnectTimerRef.current)
       reconnectTimerRef.current = null
     }
+    if (idleTimer.current !== null) window.clearTimeout(idleTimer.current)
+    idleTimer.current = null
     const socket = eventsSocketRef.current
     eventsSocketRef.current = null
     if (socket) {
@@ -595,19 +563,13 @@ export default function LectureView() {
     }
   }, [detections, localOverlay, hasFrame, videoLayoutVersion])
 
-  useEffect(() => {
-    if (activeLectureId === null) return
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [activeLectureId])
-
   const loadTeacherLectures = useCallback(async (signal?: AbortSignal) => {
     if (!teacherIsu) return
     const request = ++listRequest.current
     setLoading(true)
     try {
       const res = await listLecturesByTeacher(teacherIsu, undefined, undefined, signal)
-      if (signal?.aborted || request !== listRequest.current) return
+      if (!mountedRef.current || signal?.aborted || request !== listRequest.current) return
       const items = res.data || []
       setLectures(items)
       setListError('')
@@ -618,9 +580,9 @@ export default function LectureView() {
       }
       return items
     } catch {
-      if (!signal?.aborted && request === listRequest.current) setListError('Не удалось загрузить лекции.')
+      if (mountedRef.current && !signal?.aborted && request === listRequest.current) setListError('Не удалось загрузить лекции.')
     } finally {
-      if (request === listRequest.current) setLoading(false)
+      if (mountedRef.current && request === listRequest.current) setLoading(false)
     }
   }, [teacherIsu])
 
@@ -645,7 +607,6 @@ export default function LectureView() {
       statusSync.current?.abort()
       statusSync.current = null
       statusTarget.current = null
-      listRequest.current++
       window.removeEventListener('focus', refresh)
     }
   }, [teacherIsu, loadTeacherLectures])
@@ -714,6 +675,15 @@ export default function LectureView() {
     if (run.runId) summaryRunsRef.current.set(`${run.lectureId}:${run.runId}`, run)
   }
 
+  const storePending = () => {
+    const observations = pendingUpsertsRef.current.filter(isTrackedRun)
+    pendingUpsertsRef.current = []
+    for (const observation of observations) {
+      if (observation.name) usersByIdRef.current[observation.isu] = observation.name
+    }
+    stored.current = mergeAttendance(stored.current, observations)
+  }
+
   const flushPending = () => {
     rafIdRef.current = null
     const detections = pendingDetectionsRef.current
@@ -721,24 +691,19 @@ export default function LectureView() {
     if (detections && currentRunId.current === null && currentLectureId.current !== null) {
       setDetections(detections)
     }
-
-    const observations = pendingUpsertsRef.current.filter(isTrackedRun)
-    pendingUpsertsRef.current = []
-    if (observations.length === 0) return
-    for (const observation of observations) {
-      if (observation.name) usersByIdRef.current[observation.isu] = observation.name
-    }
-    setAttendance(previous => mergeAttendance(previous, observations))
+    storePending()
+    setAttendance(stored.current)
   }
 
   const scheduleFlush = () => {
     if (rafIdRef.current === null) rafIdRef.current = window.requestAnimationFrame(flushPending)
   }
 
-  const queueObservation = (lectureId: number, runId: string | null, observedAt: number, detection: Detection) => {
-    const observation = toObservation({ lectureId, runId }, observedAt, detection)
-    if (!observation) return
+  const queueObservation = (lectureId: number, runId: string | null, observedAt: string, detection: Detection, requestId?: string) => {
+    const observation = toObservation({ lectureId, runId }, observedAt, detection, requestId)
+    if (!observation || !isTrackedRun(observation) || pendingStopRef.current) return
     pendingUpsertsRef.current.push(observation)
+    if (pendingUpsertsRef.current.length >= 128) storePending()
     scheduleFlush()
   }
 
@@ -748,9 +713,10 @@ export default function LectureView() {
     if (data.lecture_id !== run.lectureId || data.run_id !== run.runId) {
       throw new Error('Сервер вернул данные другого запуска')
     }
-    const observations = data.observations.flatMap(item => {
+    const observations = data.observations.map(item => {
       const observation = savedObservation(run, item)
-      return observation ? [observation] : []
+      if (!observation) throw new Error('В ответе недопустимое наблюдение')
+      return observation
     })
     return { observations, state: data.state, rejected: data.rejected_count ?? 0 }
   }
@@ -787,9 +753,14 @@ export default function LectureView() {
       try {
         const { observations, state, rejected } = await readSaved(run, controller.signal)
         if (controller.signal.aborted || !isTrackedRun(run)) return
-        if (!waitForCompletion) {
-          pendingUpsertsRef.current = pendingUpsertsRef.current.concat(observations)
-          scheduleFlush()
+        if (!waitForCompletion || state === 'interrupted') {
+          const pending = pendingUpsertsRef.current.filter(isTrackedRun)
+          pendingUpsertsRef.current = []
+          replaceAttendance(mergeAttendance(stored.current, [...observations, ...pending]))
+          setReconciledRun(run.runId)
+          setRejectionWarning(rejectedWarning(rejected))
+          setReadError(false)
+          if (waitForCompletion) failFinalization('interrupted')
           return
         }
         if (state === 'completed' && pendingStopRef.current === run) {
@@ -797,19 +768,18 @@ export default function LectureView() {
           pendingUpsertsRef.current = []
           rememberForSummary(run)
           pendingStopRef.current = null
-          setAttendance(mergeAttendance({}, observations))
+          replaceAttendance(mergeAttendance({}, observations))
+          setReconciledRun(run.runId)
+          setReadError(false)
           setRejectionWarning(rejectedWarning(rejected))
           setRunStatus('stopped')
           void synchronizeLectureStatus(run.lectureId, 'completed')
           resumeLookup()
           return
         }
-        if (state === 'interrupted') {
-          failFinalization('interrupted')
-          return
-        }
       } catch {
         // A subscription can be acknowledged before the backend registers its run.
+        if (!controller.signal.aborted && isTrackedRun(run)) setReadError(true)
       }
       if (!controller.signal.aborted && isTrackedRun(run)) {
         observationTimer.current = window.setTimeout(() => { void refresh() }, 2000)
@@ -833,26 +803,35 @@ export default function LectureView() {
       if (!parsed) return
       if (parsed.lecture_id != null && Number(parsed.lecture_id) !== lectureId) return
       if (parsed.type === 'subscribed') {
+        if (parsed.run_id != null && parsed.run_id !== runId) {
+          recover.current()
+          return
+        }
         const subscription = subscriptionRef.current
         if (subscription && parsed.request_id === subscription.id && isTrackedRun(subscription.run)) {
+          if (refreshAfterReconnect.current) recover.current(true)
+          refreshAfterReconnect.current = false
+          subscription.confirmed = true
+          watchEvents(socket)
+          setEventsConnected(true)
           reconcileObservations(subscription.run)
         }
         return
       }
-      if ((parsed.run_id ?? null) !== runId) return
+      if ((parsed.run_id ?? null) !== runId || (runId && Number(parsed.lecture_id) !== lectureId)) return
       if (parsed.user) {
-        const observedAt = Date.parse(parsed.observed_at)
-        if (runId !== null && !Number.isFinite(observedAt)) return
-        queueObservation(lectureId, runId, Number.isFinite(observedAt) ? observedAt : Date.now(), {
+        if (runId && typeof parsed.observed_at !== 'string') return
+        if (subscriptionRef.current?.confirmed) watchEvents(socket)
+        queueObservation(lectureId, runId, parsed.observed_at ?? new Date().toISOString(), {
           user: parsed.user,
           group: parsed.group ?? parsed.user.group,
-        })
+        }, typeof parsed.request_id === 'string' ? parsed.request_id : undefined)
         return
       }
       const batch = Array.isArray(parsed) ? parsed : parsed.detections
       if (runId === null && Array.isArray(batch)) {
         pendingDetectionsRef.current = batch
-        const observedAt = Date.now()
+        const observedAt = new Date().toISOString()
         for (const detection of batch) queueObservation(lectureId, null, observedAt, detection)
         scheduleFlush()
       }
@@ -906,7 +885,8 @@ export default function LectureView() {
     }
     if (timestamp !== null && timestamp !== lastFrameTimestamp.current) {
       lastFrameTimestamp.current = timestamp
-      setLastFrameReceivedAt(Date.now())
+      setLastFrameReceivedAt(now)
+      if (videoRef.current?.srcObject) setHasFrame(true)
     }
     const projection = freshProjection(projectionSourceRef.current, frame, frameWh, cameraProjection)
     projectionSourceRef.current = frame && tracks
@@ -985,14 +965,31 @@ export default function LectureView() {
       if (mountedRef.current) setLastFrameReceivedAt(null)
     }
     if (sessionActionRef.current || currentLectureId.current === null) return
-    if (state === 'error' || state === 'idle') {
+    if (state === 'error' || state === 'idle' || (state === 'connecting' && lookup?.resumeBlock)) {
       setRunStatus('error')
     }
-  }, [clearLocalFaces])
+  }, [clearLocalFaces, lookup?.resumeBlock])
+
+  // A quiet lecture and a half-open connection look alike. Ask the same socket
+  // to acknowledge its idempotent subscription before opening another one.
+  const watchEvents = (socket: WebSocket, awaitingAck = false) => {
+    if (idleTimer.current !== null) window.clearTimeout(idleTimer.current)
+    idleTimer.current = window.setTimeout(() => {
+      if (eventsSocketRef.current !== socket || currentLectureId.current === null || pendingStopRef.current) return
+      setEventsConnected(false)
+      refreshAfterReconnect.current = true
+      if (awaitingAck || socket.readyState !== WebSocket.OPEN) {
+        socket.close()
+        return
+      }
+      subscribeOnSocket(socket, currentLectureId.current)
+    }, awaitingAck ? 12_000 : 300_000)
+  }
 
   const subscribeOnSocket = (socket: WebSocket, lectureId: number) => {
     const id = String(++subscriptionSequence.current)
     subscriptionRef.current = { id, run: { lectureId, runId: currentRunId.current } }
+    watchEvents(socket, true)
     socket.send(JSON.stringify({ action: 'subscribe', lecture_id: lectureId.toString(), request_id: id }))
   }
 
@@ -1005,7 +1002,6 @@ export default function LectureView() {
       eventsSocketRef.current = socket
       socket.onopen = () => {
         if (eventsSocketRef.current !== socket) return
-        setEventsConnected(true)
         subscriptionsRef.current.forEach(id => {
           subscribeOnSocket(socket, id)
         })
@@ -1015,12 +1011,19 @@ export default function LectureView() {
         void handleEventsRaw(ev.data, socket)
       }
       socket.onerror = () => {}
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         if (eventsSocketRef.current !== socket) return
         eventsSocketRef.current = null
+        if (idleTimer.current !== null) window.clearTimeout(idleTimer.current)
+        idleTimer.current = null
         subscriptionRef.current = null
         cancelObservationSync()
         setEventsConnected(false)
+        refreshAfterReconnect.current = true
+        if (event?.code === 4401 || event?.code === 4403 || event?.code === 1008) {
+          recover.current()
+          return
+        }
         if (subscriptionsRef.current.size > 0 && mountedRef.current) {
           if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current)
           reconnectTimerRef.current = window.setTimeout(() => {
@@ -1075,12 +1078,17 @@ export default function LectureView() {
     lecturesExport.current?.abort()
   }
 
+  const applyLocalResume = (server: ServerRun, request: AbortController) => {
+    const resumeBlock = server.can_resume ? undefined : server.resume_block_reason ?? 'denied'
+    setLookup({ lectureId: server.lecture_id, request, phase: 'ready', resumeBlock })
+  }
+
   const checkRun = async (lectureId: number, intent: RunIntent) => {
     cancelLookup()
     const request = new AbortController()
     lookupRequest.current = request
-    const update = (phase: Lookup['phase'], preview = false) => {
-      if (isCurrent(request)) setLookup({ lectureId, request, phase, preview })
+    const update = (phase: Lookup['phase']) => {
+      if (isCurrent(request)) setLookup({ lectureId, request, phase })
     }
     update('checking')
     setRemoteRun(null)
@@ -1109,14 +1117,8 @@ export default function LectureView() {
       return
     }
     if (same && server.state === 'running' && currentLectureId.current !== null) {
-      if (!server.can_resume) {
-        // A denial can arrive before the socket closes. Cancel its automatic retries too.
-        cameraSenderRef.current?.stop()
-        setLookup({ lectureId, request, phase: 'ready', preview: false, resumeDenied: true })
-        return
-      }
-      update('ready')
-      if (intent.action === 'retry' && intent.runId === server.run_id && !pending) {
+      applyLocalResume(server, request)
+      if (server.can_resume && intent.action === 'retry' && intent.runId === server.run_id && !pending) {
         await reconnectVideo(lectureId, request)
       }
       return
@@ -1156,7 +1158,7 @@ export default function LectureView() {
       return
     }
 
-    update('ready', intent.action === 'open' && !!intent.preview && server.state === 'none')
+    update('ready')
     if (intent.action !== 'open') void loadTeacherLectures()
     if (server.state === 'none' || server.state === 'running') {
       if (tracked?.lectureId === lectureId) {
@@ -1174,7 +1176,9 @@ export default function LectureView() {
     pendingUpsertsRef.current = []
     setStartAttempt(null)
     setSession({ lectureId, active: false })
-    setAttendance({})
+    setReconciledRun(null)
+    setReadError(false)
+    replaceAttendance({})
     setArchiveWarning('')
     setRejectionWarning('')
     if (server.state === 'completed') {
@@ -1220,7 +1224,9 @@ export default function LectureView() {
       pendingDetectionsRef.current = null
       lastFrameTimestamp.current = null
       setLastFrameReceivedAt(null)
-      setNow(Date.now())
+      setReconciledRun(null)
+      setReadError(false)
+      refreshAfterReconnect.current = false
       void synchronizeLectureStatus(finalId, 'running')
       setStartAttempt(null)
       setRunStatus('starting')
@@ -1234,7 +1240,7 @@ export default function LectureView() {
       // Connect events WebSocket (backend → frontend for recognition results)
       sendSubscribe(finalId)
 
-      setAttendance({})
+      replaceAttendance({})
       setDetections([])
       await sender.start()
       if (!mountedRef.current) return
@@ -1251,7 +1257,7 @@ export default function LectureView() {
         setRunStatus('error')
       } else if (submitted) {
         recheck = axios.isAxiosError(err) && err.response?.status === 409
-        if (!recheck) setLookup({ lectureId, request, phase: 'unavailable', preview: false })
+        if (!recheck) setLookup({ lectureId, request, phase: 'unavailable' })
         return
       }
       alert((startedLectureId === null ? 'Не удалось запустить лекцию: ' : 'Не удалось запустить видеопоток: ') + lectureErrorMessage(err) +
@@ -1299,7 +1305,9 @@ export default function LectureView() {
       pendingStopRef.current = displayed
       setRemoteRun(null)
       setSession({ lectureId: displayed.lectureId, active: false })
-      setAttendance({})
+      setReconciledRun(null)
+      setReadError(false)
+      replaceAttendance({})
       setArchiveWarning('')
       setRejectionWarning('')
     }
@@ -1307,6 +1315,8 @@ export default function LectureView() {
     if (pending ? observationSync.current !== null : currentLectureId.current === null) return
     const run = pending ?? trackedRun()
     if (!run || run.lectureId !== selectedLectureId || run.runId !== displayed.runId || !isTrackedRun(run)) return
+    storePending()
+    setAttendance(stored.current)
     pendingStopRef.current = run
     sessionActionRef.current = 'stopping'
     sessionExport.current?.abort()
@@ -1331,7 +1341,7 @@ export default function LectureView() {
       setSession({ lectureId: run.lectureId, active: false })
       if (run.runId === null) {
         const presentIds = sessionAttendanceRef.current[run.lectureId] ??= new Set<string>()
-        for (const isu of Object.keys(attendance)) presentIds.add(isu)
+        for (const isu of Object.keys(stored.current)) presentIds.add(isu)
         for (const observation of pendingUpsertsRef.current.filter(isTrackedRun)) {
           presentIds.add(observation.isu)
           if (observation.name) usersByIdRef.current[observation.isu] = observation.name
@@ -1365,9 +1375,16 @@ export default function LectureView() {
   const stopping = status === 'stopping' || status === 'finalizing' || Boolean(stopError)
   const remote = remoteRun?.lecture_id === selectedLectureId ? remoteRun : null
   const displayedRun = showSession ? trackedRun() : null
-  const resumeDenied = showSession && activeLectureId !== null && !stopping && lookup?.resumeDenied
+  const resumeBlock = showSession && activeLectureId !== null && !stopping ? lookup?.resumeBlock : undefined
+  useLayoutEffect(() => {
+    if (!resumeBlock) return
+    const sender = cameraSenderRef.current
+    // A disconnected socket can schedule an automatic retry even after the archive check.
+    if (resumeBlock === 'archive_unavailable' && runStatus === 'running' && sender?.isRunning()) return
+    sender?.stop()
+  }, [resumeBlock, runStatus])
   const retryVideo = () => {
-    if (!ready() || resumeDenied || sessionActionRef.current || pendingStopRef.current ||
+    if (!ready() || resumeBlock || sessionActionRef.current || pendingStopRef.current ||
       !displayedRun?.runId || displayedRun.lectureId !== currentLectureId.current || !isTrackedRun(displayedRun)) return
     return checkRun(displayedRun.lectureId, { action: 'retry', runId: displayedRun.runId })
   }
@@ -1375,6 +1392,25 @@ export default function LectureView() {
     currentLectureId.current === null && status !== 'starting' && !stopping && !remote
   const exportBlocked = !canExport()
   const pendingExportMessage = 'Сервер ещё завершает запуск. Повторите выгрузку после завершения.'
+
+  const exportRows = (entries: Record<string, AttendanceEntry>, journal?: LectureJournal) => {
+    const saved = new Map(journal?.items.map(item => [item.isu, item]))
+    return Object.values(entries).map(({ isu, name, patronymic, lastSeen, history }) => {
+      const row = saved.get(isu)
+      return {
+        id: isu, name: [name || isu, patronymic].filter(Boolean).join(' '),
+        presentUs: row?.present_us ?? history.totalUs,
+        count: row?.detection_count ?? history.times.length, lastSeen: row?.last_seen_at ?? lastSeen,
+      }
+    })
+  }
+  const exportInfo = async (run: LectureRun, rejected: number, signal: AbortSignal) => {
+    const journal = run.runId ? await getCompletedJournal(run.lectureId, run.runId, signal) : undefined
+    return {
+      ...run, journal, rejected: Math.max(rejected, journal?.rejected_count ?? 0),
+      zone: journal?.time_zone ?? lectures.find(l => l.id === run.lectureId)?.time_zone ?? siteZone,
+    }
+  }
 
   const exportCurrentSession = async () => {
     const run = trackedRun()
@@ -1384,7 +1420,7 @@ export default function LectureView() {
     sessionExport.current = controller
     const stillSelected = () => canExport() && !controller.signal.aborted && isTrackedRun(run)
     try {
-      const { observations: saved, state } = await readSaved(run, controller.signal)
+      const { observations: saved, state, rejected } = await readSaved(run, controller.signal)
       if (!stillSelected()) return
       if (run.runId && lastStoppedRunRef.current?.runId === run.runId && state !== 'completed') {
         alert(pendingExportMessage)
@@ -1393,12 +1429,8 @@ export default function LectureView() {
       const entries = run.runId && lastStoppedRunRef.current?.runId === run.runId
         ? mergeAttendance({}, saved)
         : mergeAttendance(attendance, [...pendingUpsertsRef.current.filter(isTrackedRun), ...saved])
-      const arr = Object.values(entries).map(({ isu, name, history }) => ({
-        id: isu, name: name ?? isu,
-        totalMs: history.times.length === 1 ? null : history.totalMs,
-        total: history.times.length === 1 ? 'Недостаточно наблюдений' : fmtMs(history.totalMs, 'csv'),
-      }))
-      exportAttendanceToXlsx(arr, 'lecture_session.csv')
+      const info = await exportInfo(run, rejected, controller.signal)
+      if (stillSelected()) exportAttendanceToXlsx(exportRows(entries, info.journal), 'lecture_session.csv', info)
     } catch (error) {
       if (stillSelected()) alert('Не удалось получить наблюдения для выгрузки: ' + lectureErrorMessage(error))
     } finally {
@@ -1416,21 +1448,26 @@ export default function LectureView() {
       const sessions = Object.fromEntries(Object.entries(sessionAttendanceRef.current)
         .map(([id, students]) => [id, new Set(students)]))
       const names = { ...usersByIdRef.current }
+      const details: SessionDetail[] = []
       for (const run of summaryRunsRef.current.values()) {
-        const { observations: saved, state } = await readSaved(run, controller.signal)
+        const { observations: saved, state, rejected } = await readSaved(run, controller.signal)
         if (!stillSelected()) return
         if (state !== 'completed') {
           alert(`Лекция №${run.lectureId}. ${pendingExportMessage}`)
           return
         }
         const students = sessions[run.lectureId] ??= new Set<string>()
-        for (const observation of saved) {
-          students.add(observation.isu)
-          if (observation.name) names[observation.isu] = observation.name
+        const info = await exportInfo(run, rejected, controller.signal)
+        if (!stillSelected()) return
+        const rows = exportRows(mergeAttendance({}, saved), info.journal)
+        details.push({ ...info, rows })
+        for (const row of rows) {
+          students.add(row.id)
+          names[row.id] = row.name
         }
       }
       if (stillSelected()) {
-        exportSessionsToXlsx(sessions, names, 'attendance_by_lecture.csv')
+        exportSessionsToXlsx(sessions, names, 'attendance_by_lecture.csv', details)
       }
     } catch (error) {
       if (stillSelected()) {
@@ -1446,7 +1483,167 @@ export default function LectureView() {
   const visibleStatus = startAttempt?.lectureId === selectedLectureId
     ? startAttempt.status
     : showSession ? runStatus : remote?.can_resume ? 'running' : 'idle'
-  const students = showSession ? Object.values(attendance) : []
+  const lectureId = !catalogOpen && selectedLectureId !== '' ? selectedLectureId : undefined
+  const runId = ready() ? (displayedRun?.runId ?? remote?.run_id ?? undefined) : undefined
+  const phase = !showSession ? 'watch' : stopError ? 'retry' : stopping ? 'stopping' :
+    runStatus === 'stopped' ? 'final' : 'watch'
+  const { data: snapshot, error: journalError, tick, now, elapsedUs, refresh: refreshJournal } =
+    useLectureJournal(lectureId, runId, phase)
+  const exact = !!runId && runId === reconciledRun && showSession && !stopping
+  const merged = useMemo(() => {
+    if (!snapshot || !showSession || !runId) return snapshot
+    const live = liveJournal(snapshot, attendance, exact)
+    // The journal can finish before the final saved-events read has succeeded.
+    return phase === 'stopping' && live.state === 'completed' ? { ...live, state: 'stopping' as const } : live
+  }, [snapshot, attendance, exact, showSession, runId, phase])
+  const journal = useMemo(() => {
+    if (!merged) return undefined
+    const active = phase === 'watch' && merged.state === 'running' && !merged.run?.drain_requested_at
+    const duration = merged.actual_duration_us
+    const actual_duration_us = active && duration != null ? duration + elapsedUs : duration
+    const incompleteRead = journalError || (showSession && (readError || !!rejectionWarning)) ||
+      (phase !== 'final' && stopping && merged.assessment === 'final')
+    if (incompleteRead) return {
+      ...merged, actual_duration_us, assessment: 'incomplete' as const,
+      issues: [...new Set([...merged.issues, rejectionWarning ? 'rejected' : 'unsynced'])],
+    }
+    return actual_duration_us === duration ? merged : { ...merged, actual_duration_us }
+  }, [merged, elapsedUs, phase, showSession, readError, rejectionWarning, journalError, stopping])
+  const verified = lookup?.phase === 'ready' && preparingId === null
+  const healthy = isStreamHealthy(lastFrameReceivedAt, eventsConnected, tick) && Number.isFinite(now)
+  const incomplete = !!journalError || !verified || (showSession && (readError || !!rejectionWarning ||
+    stopping || status === 'interrupted'))
+  const timer = lookup?.phase === 'unavailable' ? 'Время —' : !verified ? 'Уточняем время…'
+    : timerLabel(journal, now, phase, !!runId, selected?.status)
+
+  // No camera or start action on visibility changes. Revalidate the identity before
+  // resuming a detached workspace, and never interrupt a pending final read.
+  const recover = useRef<(subscribed?: boolean) => void>(() => {})
+  const refreshWorkspace = useCallback(() => recover.current(), [])
+  useLayoutEffect(() => {
+    recover.current = (subscribed = false) => {
+      if (lectureId === undefined || !lookup || !isCurrent(lookup.request)) return
+      if (sessionActionRef.current || pendingStopRef.current) {
+        refreshJournal()
+        return
+      }
+      if (lookup.phase === 'unavailable') {
+        void checkRun(lectureId, { action: 'open' })
+        return
+      }
+      if (!ready()) return
+      const request = lookup.request
+      const sequence = ++recoverySequence.current
+      void getServerRun(lectureId, request.signal).then(result => {
+        if (sequence !== recoverySequence.current || !isCurrent(request) || sessionActionRef.current || pendingStopRef.current) return
+        if ((result.run_id ?? undefined) !== runId ||
+            (result.state === 'running' && phase === 'final') ||
+            (runId && result.state !== 'running' && phase !== 'final')) {
+          void checkRun(lectureId, { action: 'open' })
+          return
+        }
+        if (result.state === 'running') {
+          if (remote) setRemoteRun(result)
+          else if (currentLectureId.current === lectureId && currentRunId.current === result.run_id) {
+            applyLocalResume(result, request)
+          }
+        }
+        refreshJournal()
+        if (!subscribed && runId && currentRunId.current === runId) reconcileObservations({ lectureId, runId })
+      }).catch(() => {
+        if (sequence === recoverySequence.current && isCurrent(request)) {
+          setReadError(true)
+          refreshJournal()
+        }
+      })
+    }
+  })
+  useEffect(() => {
+    let scheduled: number | undefined
+    const resume = () => {
+      if (scheduled !== undefined) return
+      scheduled = window.setTimeout(() => {
+        scheduled = undefined
+        recover.current()
+      }, 0)
+      if (currentLectureId.current !== null && !pendingStopRef.current) {
+        clearLocalFaces(false)
+        setDetections([])
+        setLastFrameReceivedAt(null)
+        setHasFrame(false)
+        const canvas = canvasRef.current
+        canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height)
+      }
+    }
+    const visible = () => { if (!document.hidden) resume() }
+    const restored = (event: PageTransitionEvent) => { if (event.persisted) resume() }
+    document.addEventListener('visibilitychange', visible)
+    window.addEventListener('online', resume)
+    window.addEventListener('pageshow', restored)
+    document.addEventListener('resume', visible)
+    return () => {
+      window.clearTimeout(scheduled)
+      document.removeEventListener('resume', visible)
+      document.removeEventListener('visibilitychange', visible)
+      window.removeEventListener('online', resume)
+      window.removeEventListener('pageshow', restored)
+    }
+  }, [clearLocalFaces])
+
+  const dialog = useMemo(() => {
+    if (!analytics) return null
+    const sameRun = analytics.runId === runId && analytics.lecture.id === lectureId
+    const live = sameRun ? journal : undefined
+    return <TeacherAnalyticsDialog
+      onClose={() => setAnalytics(null)}
+      previewControls={previewControls}
+      context={{
+        ...analytics, live, incomplete: !sameRun || incomplete,
+        streaming: sameRun && eventsConnected && phase === 'watch',
+        onRefresh: refreshWorkspace,
+        active: sameRun && !!runId && phase !== 'final' && live?.state !== 'completed' && live?.state !== 'interrupted',
+      }}
+    />
+  }, [analytics, runId, lectureId, journal, phase, incomplete, eventsConnected, previewControls, refreshWorkspace])
+
+  const fallback = useMemo(() => {
+    if (journal && !journalError && (verified || lookup?.phase === 'unavailable')) return null
+    const known = new Map<string, { isu: string; name: string; last: string; duration: string }>()
+    if (verified && journal) {
+      for (const row of journal.items) {
+        if (row.last_seen_at) known.set(row.isu, {
+          isu: row.isu, name: [row.last_name, row.first_name, row.patronymic].filter(Boolean).join(' '),
+          last: row.last_seen_at, duration: formatPresence(row.present_us, row.detection_count),
+        })
+      }
+    }
+    if (showSession && runId) {
+      for (const entry of Object.values(attendance)) {
+        if (!known.has(entry.isu)) known.set(entry.isu, {
+          isu: entry.isu, name: [entry.name || entry.isu, entry.patronymic].filter(Boolean).join(' '),
+          last: entry.lastSeen, duration: formatPresence(entry.history.totalUs, entry.history.times.length),
+        })
+      }
+    }
+    const students = [...known.values()]
+    return (
+      <div className="workspace-attendance-empty">
+        <strong>{journalError || 'Загружаем журнал…'}</strong>
+        <span role="status">{journalError ? 'Состав групп не подтверждён.' : 'Уточняем состав и состояние занятия.'}</span>
+        {journalError && <button className="btn" onClick={runId ? refreshWorkspace : refreshJournal}>Повторить</button>}
+        <section aria-label="Известные отметки">
+          Известные отметки <span className="badge">{students.length}</span>
+          {students.map(student => (
+            <p key={student.isu}>
+              <strong>{student.name} · ИСУ {student.isu}</strong>
+              <br />{formatSeen(student.last, selected?.date || student.last, journal?.time_zone)}
+              {' · '}{student.duration}
+            </p>
+          ))}
+        </section>
+      </div>
+    )
+  }, [journal, journalError, showSession, runId, attendance, refreshJournal, refreshWorkspace, selected?.date, verified, lookup?.phase])
   const otherPending = pendingStopRef.current && pendingStopRef.current.lectureId !== selectedLectureId
     ? lectures.find(item => item.id === pendingStopRef.current?.lectureId) : null
 
@@ -1475,12 +1672,14 @@ export default function LectureView() {
         onCreate={() => setForm({})}
         onEdit={lecture => setForm({ lecture })}
         onDelete={lecture => { void removeLecture(lecture) }}
-        onOpen={lecture => openLecture(lecture, { action: 'open', preview: true })}
+        onOpen={lecture => openLecture(lecture, { action: 'open' })}
         onStart={openLecture}
       />
       <LectureWorkspace
         hidden={catalogOpen}
         lecture={selected}
+        timer={timer}
+        timeZone={journal?.time_zone ?? selected?.time_zone}
         syncing={syncingLectureId === selected?.id}
         onBack={() => {
           cancelLookup()
@@ -1500,9 +1699,9 @@ export default function LectureView() {
             onStream={handleStream}
             onStateChange={handleCameraState}
             onDeviceSelect={() => setCameraOverrideFor(selected?.id ?? null)}
-            autoPreview={ready() && !!lookup?.preview && !remote && !showSession && !busy}
+            autoPreview={false}
             showControls={false}
-            disabled={!ready() || resumeDenied || status === 'starting' || stopping}
+            disabled={!ready() || !!resumeBlock || remote?.can_resume === false || status === 'starting' || stopping}
           />
         }
         actions={<>
@@ -1544,6 +1743,7 @@ export default function LectureView() {
             <>
               <p role="status">{remote.can_resume
                 ? 'Лекция уже идёт. Можно подключиться или остановить её без камеры.'
+                : remote.resume_block_reason === 'archive_unavailable' ? archiveRetry
                 : 'Съёмка прервана. Завершите текущий запуск перед новым.'}</p>
               <button className="btn secondary" disabled={!ready() || busy}
                 onClick={() => stopSession({ lectureId: remote.lecture_id, runId: remote.run_id }, true)}>
@@ -1552,10 +1752,15 @@ export default function LectureView() {
             </>
           )}
           {showSession && rejectionWarning && <p role="alert">{rejectionWarning}</p>}
-          {resumeDenied && (
+          {resumeBlock === 'archive_unavailable' && (
+            <p role="status">{runStatus === 'running'
+              ? 'Архив лекции временно недоступен. Съёмка продолжается.'
+              : archiveRetry}</p>
+          )}
+          {resumeBlock === 'denied' && (
             <p role="status">Съёмка прервана. Сервер не разрешает подключить видео повторно. Остановите лекцию.</p>
           )}
-          {showSession && visibleStatus === 'error' && activeLectureId !== null && !stopError && !resumeDenied && (
+          {showSession && visibleStatus === 'error' && activeLectureId !== null && !stopError && !resumeBlock && (
             <button className="btn primary" disabled={!ready()} onClick={retryVideo}>Подключить видео повторно</button>
           )}
           <div className="lecture-status">Статус: <strong>{sessionLabels[visibleStatus]}</strong></div>
@@ -1563,7 +1768,19 @@ export default function LectureView() {
             <p role="alert">{stopError || archiveWarning}</p>
           )}
         </>}
+        analytics={
+          <button
+            className="btn primary workspace-analytics"
+            disabled={!selected || lookup?.phase === 'checking' || preparingId !== null}
+            aria-haspopup="dialog"
+            onClick={event => {
+              event.currentTarget.focus({ preventScroll: true })
+              if (selected) setAnalytics({ lecture: selected, lectures, runId })
+            }}
+          >Аналитика</button>
+        }
         reports={<>
+          <small className="workspace-export-note">Все распознанные без фильтров. Сводка по лекциям включает завершённые запуски этой вкладки.</small>
           <button
             className="btn"
             onClick={exportCurrentSession}
@@ -1571,14 +1788,6 @@ export default function LectureView() {
             title={!showSession ? 'Сначала запустите лекцию или подключитесь к ней' : undefined}
           >Скачать .csv (сессия)</button>
           <button className="btn" onClick={exportByLectures} disabled={exportBlocked}>Скачать .csv (по лекциям)</button>
-          <button
-            className="btn"
-            aria-haspopup="dialog"
-            onClick={event => {
-              event.currentTarget.focus({ preventScroll: true })
-              setShowAnalyticsModal(true)
-            }}
-          >Аналитика</button>
         </>}
         video={<>
           <video
@@ -1592,34 +1801,23 @@ export default function LectureView() {
             style={{ display: hasFrame ? '' : 'none' }}
           />
           <canvas ref={canvasRef} className="video-canvas" />
-          {!hasFrame && visibleStatus !== 'running' && <LectureVideoPlaceholder />}
+          {!hasFrame && <LectureVideoPlaceholder />}
         </>}
-        attendance={students.length === 0 ? (
-          <div className="workspace-attendance-empty">
-            <strong>Нет отметок</strong>
-            <span>{emptyAttendanceMessage(visibleStatus, selected?.status === 'running')}</span>
-          </div>
-        ) : students.map(student => {
-          const lastSeen = student.history.times[student.history.times.length - 1]
-          return (
-            <LectureAttendanceItem
-              key={student.isu}
-              name={student.name ?? student.isu}
-              patronymic={student.patronymic}
-              isu={student.isu}
-              group={student.group}
-              duration={student.history.times.length === 1 ? 'Недостаточно наблюдений' : fmtMs(student.history.totalMs, 'display')}
-              presence={presenceLabel(lastSeen, lastFrameReceivedAt, eventsConnected, now)}
-              lastSeen={new Date(lastSeen).toLocaleTimeString()}
-            />
-          )
-        })}
-        attendanceCount={students.length}
-        onClear={() => {
-          if (!showSession) return
-          setAttendance({})
-          setDetections([])
-        }}
+        attendance={<>
+          {fallback}
+          {journal && (
+            <div className="workspace-journal" hidden={!!fallback}>
+              <LectureJournalTable
+                key={journal.lecture_id}
+                journal={journal}
+                now={now}
+                healthy={healthy}
+                onRefresh={refreshWorkspace}
+                incomplete={incomplete}
+              />
+            </div>
+          )}
+        </>}
       />
 
       {form && teacherIsu && (
@@ -1635,7 +1833,7 @@ export default function LectureView() {
         />
       )}
 
-      {showAnalyticsModal && <TeacherAnalyticsDialog onClose={() => setShowAnalyticsModal(false)} />}
+      {dialog}
 
     </div>
   )

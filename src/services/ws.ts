@@ -1,4 +1,4 @@
-export type MsgHandler = (msg: any) => void
+export type MsgHandler = (msg: unknown) => void
 
 export class WsService {
   private url: string
@@ -55,7 +55,7 @@ export class WsService {
     }
   }
 
-  send(obj: any) {
+  send(obj: unknown) {
     if (!this.socket) return
     if (this.socket.readyState === WebSocket.OPEN) {
       try { this.socket.send(JSON.stringify(obj)) } catch (e) { console.error(e) }
@@ -66,7 +66,7 @@ export class WsService {
   removeHandler(h: MsgHandler) { this.handlers = this.handlers.filter(x => x !== h) }
 
   close() {
-    try { this.socket?.close() } catch {}
+    this.socket?.close()
     this.socket = null
     this.handlers = []
   }

@@ -1,10 +1,8 @@
-import { useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
 import { isAxiosError } from 'axios'
 import type { AxiosProgressEvent } from 'axios'
 import {
   uploadFaces,
-  getVisitSubjects,
-  getVisitLecturesBySubject,
   getConsents,
   giveBiometricConsent,
   revokeBiometricConsent,
@@ -12,7 +10,7 @@ import {
   getMyFaceBlob,
 } from '../services/api'
 import { AuthContext } from '../contexts/AuthContext'
-import type { Subject as SubjectType } from '../types'
+import StudentVisitsAnalytics from './StudentVisitsAnalytics'
 import ConsentModal from './ConsentModal'
 import StudentPersonalDetails from './StudentPersonalDetails'
 import {
@@ -21,7 +19,6 @@ import {
   BIOMETRIC_CONSENT_VERSION,
 } from '../legal/consent'
 import './student-profile.css'
-import './student-visits.css'
 import './consent.css'
 
 type Slot = 'left' | 'center' | 'right'
@@ -181,6 +178,7 @@ function StudentFacesUpload() {
         const active = (res.data?.consents ?? []).some(
           (c) => c.type === 'biometric' && c.active
         )
+        setSavedLoading(active)
         setBiometricConsent(active)
       })
       .catch(() => {
@@ -194,15 +192,12 @@ function StudentFacesUpload() {
   useEffect(() => {
     if (biometricConsent === null) return
     let active = true
-    setSavedLoading(biometricConsent)
-    setSavedLoadError(false)
     const replaceSaved = (next: PhotosBySlot<string>, timestamp: string | null = null) => {
       Object.values(savedRef.current).forEach(URL.revokeObjectURL)
       savedRef.current = next
       setSaved(next)
       setUpdatedAt(timestamp)
     }
-    if (!biometricConsent) replaceSaved({})
     const load = async () => {
       try {
         const { data: meta } = await getMyFacesMeta()
@@ -295,6 +290,12 @@ function StudentFacesUpload() {
     !consentBusy &&
     ((hasNewFiles && hasAllSaved) || hasAllNewFiles)
 
+  const refreshPhotos = () => {
+    setSavedLoading(true)
+    setSavedLoadError(false)
+    setPhotosRefresh((value) => value + 1)
+  }
+
   const doUpload = async () => {
     const files: PhotosBySlot<File> = {}
     for (const slot of PHOTO_SLOTS) {
@@ -319,7 +320,7 @@ function StudentFacesUpload() {
 
       updateDrafts({})
       setProgress(0)
-      setPhotosRefresh((value) => value + 1)
+      refreshPhotos()
       void auth?.refresh().catch(() => undefined)
     } catch (err) {
       setUploadError(photoUploadError(err, maxPhotoMiB))
@@ -345,6 +346,7 @@ function StudentFacesUpload() {
     setConsentBusy(true)
     try {
       await giveBiometricConsent()
+      setSavedLoading(true)
       setBiometricConsent(true)
       setConsentModalOpen(false)
       await doUpload()
@@ -368,6 +370,12 @@ function StudentFacesUpload() {
     try {
       await revokeBiometricConsent()
       setBiometricConsent(false)
+      setSavedLoading(false)
+      setSavedLoadError(false)
+      Object.values(savedRef.current).forEach(URL.revokeObjectURL)
+      savedRef.current = {}
+      setSaved({})
+      setUpdatedAt(null)
       await auth?.refresh()
       alert('Согласие отозвано, биометрические данные удалены')
     } catch (err) {
@@ -478,7 +486,7 @@ function StudentFacesUpload() {
         {savedLoadError && (
           <div className="error-text" role="status">
             Не удалось обновить сохранённые фотографии.{' '}
-            <button type="button" className="consent-link" onClick={() => setPhotosRefresh((value) => value + 1)}>
+            <button type="button" className="consent-link" onClick={refreshPhotos}>
               Повторить загрузку
             </button>
           </div>
@@ -558,348 +566,16 @@ function StudentFacesUpload() {
   )
 }
 
-
-
-type VisitItem = {
-  date: string
-  lecture_id: number
-  present_seconds: number
-  teacher_isu?: string
-}
-
-function StudentVisitsAnalytics() {
-  const [subjects, setSubjects] = useState<SubjectType[]>([])
-  const [selected, setSelected] = useState<number | null>(null)
-  const [dateFrom, setDateFrom] = useState<string>('')
-  const [dateTo, setDateTo] = useState<string>('')
-  const [order, setOrder] = useState<'desc' | 'asc'>('desc')
-  const [page, setPage] = useState<number>(1)
-  const [pageSize, setPageSize] = useState<number>(20)
-  const [gapSeconds, setGapSeconds] = useState<number>(1) // базовый gap = 1s
-  const [items, setItems] = useState<VisitItem[]>([])
-  const [meta, setMeta] = useState<{ page: number; page_size: number; total: number }>({
-    page: 1,
-    page_size: 20,
-    total: 0,
-  })
-  const [loadingSubjects, setLoadingSubjects] = useState(false)
-  const [loadingLectures, setLoadingLectures] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    let mounted = true
-    setLoadingSubjects(true)
-    setError(null)
-
-    getVisitSubjects()
-      .then((res) => {
-        const s = (res.data?.subjects ?? []) as SubjectType[]
-        if (!mounted) return
-        setSubjects(s)
-        if (s.length > 0) setSelected((prev) => prev ?? s[0].id)
-      })
-      .catch((err) => {
-        console.error('Не удалось загрузить subjects из /api/visits/lectures/subjects', err)
-        setError('Не удалось загрузить предметы посещений')
-        setSubjects([])
-        setSelected(null)
-      })
-      .finally(() => {
-        if (mounted) setLoadingSubjects(false)
-      })
-
-    return () => {
-      mounted = false
-    }
-  }, [])
-
-  const loadLectures = async (subjectId: number | null, opts?: { resetPage?: boolean }) => {
-    if (!subjectId) return
-    const p = opts?.resetPage ? 1 : page
-    setLoadingLectures(true)
-    setError(null)
-
-    try {
-      const res = await getVisitLecturesBySubject(subjectId, {
-        date_from: dateFrom || undefined,
-        date_to: dateTo || undefined,
-        order,
-        page: p,
-        page_size: pageSize,
-        gap_seconds: gapSeconds,
-      })
-
-      const data = res.data
-      const itemsFromApi = Array.isArray(data?.items) ? (data.items as VisitItem[]) : []
-      const metaFromApi = data?.meta ?? { page: p, page_size: pageSize, total: itemsFromApi.length }
-      setItems(itemsFromApi)
-      setMeta(metaFromApi)
-      setPage(metaFromApi.page ?? p)
-    } catch (err: any) {
-      console.error('Ошибка загрузки лекций (/api/visits/lectures/{subject_id}):', err)
-      setError('Не удалось загрузить лекции для выбранного предмета')
-      setItems([])
-      setMeta({ page: p, page_size: pageSize, total: 0 })
-    } finally {
-      setLoadingLectures(false)
-    }
-  }
-
-  useEffect(() => {
-    if (selected !== null) loadLectures(selected, { resetPage: true })
-  }, [selected, order, pageSize, gapSeconds])
-
-  useEffect(() => {
-    if (selected !== null) {
-      const t = setTimeout(() => loadLectures(selected, { resetPage: true }), 300)
-      return () => clearTimeout(t)
-    }
-  }, [dateFrom, dateTo, selected])
-
-  const totalPages = useMemo(() => {
-    const ps = meta.page_size || pageSize
-    return Math.max(1, Math.ceil((meta.total || 0) / ps))
-  }, [meta, pageSize])
-
-  const onPrev = () => {
-    if (page <= 1 || selected === null) return
-    const np = page - 1
-    setPage(np)
-    // load with new page
-    getVisitLecturesBySubject(selected, {
-      date_from: dateFrom || undefined,
-      date_to: dateTo || undefined,
-      order,
-      page: np,
-      page_size: pageSize,
-      gap_seconds: gapSeconds,
-    })
-      .then((res) => {
-        const data = res.data
-        const itemsFromApi = Array.isArray(data?.items) ? (data.items as VisitItem[]) : []
-        const metaFromApi = data?.meta ?? { page: np, page_size: pageSize, total: itemsFromApi.length }
-        setItems(itemsFromApi)
-        setMeta(metaFromApi)
-        setPage(metaFromApi.page ?? np)
-      })
-      .catch((err) => {
-        console.error('Ошибка при перелистывании назад:', err)
-        setError('Не удалось загрузить страницу')
-      })
-  }
-
-  const onNext = () => {
-    if (page >= totalPages || selected === null) return
-    const np = page + 1
-    setPage(np)
-    getVisitLecturesBySubject(selected, {
-      date_from: dateFrom || undefined,
-      date_to: dateTo || undefined,
-      order,
-      page: np,
-      page_size: pageSize,
-      gap_seconds: gapSeconds,
-    })
-      .then((res) => {
-        const data = res.data
-        const itemsFromApi = Array.isArray(data?.items) ? (data.items as VisitItem[]) : []
-        const metaFromApi = data?.meta ?? { page: np, page_size: pageSize, total: itemsFromApi.length }
-        setItems(itemsFromApi)
-        setMeta(metaFromApi)
-        setPage(metaFromApi.page ?? np)
-      })
-      .catch((err) => {
-        console.error('Ошибка при перелистывании вперёд:', err)
-        setError('Не удалось загрузить страницу')
-      })
-  }
-
-  const formatSeconds = (s: number) => {
-    if (!s) return '0s'
-    const h = Math.floor(s / 3600)
-    const m = Math.floor((s % 3600) / 60)
-    const sec = s % 60
-    return `${h ? h + 'h ' : ''}${m ? m + 'm ' : ''}${sec ? sec + 's' : ''}`.trim()
-  }
-
-  return (
-    <div className="visits-card" style={{ marginTop: 18 }}>
-      <div className="visits-header">
-        <div className="visits-title">Аналитика посещаемости — лекции</div>
-        <div className="visits-controls">
-          <div className="control-row">
-            <label className="label">Предмет</label>
-            <div className="select-wrap">
-              <select
-                value={selected ?? ''}
-                onChange={(e) => {
-                  const val = e.target.value ? Number(e.target.value) : null
-                  setSelected(val)
-                  setPage(1)
-                }}
-                disabled={loadingSubjects}
-              >
-                <option value="" disabled>
-                  {loadingSubjects ? 'Загрузка...' : 'Выберите предмет'}
-                </option>
-                {subjects.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div className="control-row">
-            <label className="label">Период с</label>
-            <input
-              type="date"
-              value={dateFrom}
-              onChange={(e) => {
-                setDateFrom(e.target.value)
-                setPage(1)
-              }}
-            />
-            <label className="label">по</label>
-            <input
-              type="date"
-              value={dateTo}
-              onChange={(e) => {
-                setDateTo(e.target.value)
-                setPage(1)
-              }}
-            />
-          </div>
-
-          <div className="control-row small">
-            <label className="label">Сортировка</label>
-            <select value={order} onChange={(e) => setOrder(e.target.value as 'asc' | 'desc')}>
-              <option value="desc">По убыванию</option>
-              <option value="asc">По возрастанию</option>
-            </select>
-            <label className="label">Стр.</label>
-            <select
-              value={pageSize}
-              onChange={(e) => {
-                setPageSize(Number(e.target.value))
-                setPage(1)
-              }}
-            >
-              <option value={10}>10</option>
-              <option value={20}>20</option>
-              <option value={50}>50</option>
-            </select>
-            <label className="label">Gap sec</label>
-            <input
-              type="number"
-              min={0}
-              value={gapSeconds ?? ''}
-              onChange={(e) => setGapSeconds(e.target.value ? Number(e.target.value) : 1)}
-            />
-          </div>
-        </div>
-      </div>
-
-      <div className="visits-body">
-        {error && <div className="visits-error">{error}</div>}
-
-        {subjects.length === 0 && !loadingSubjects ? (
-          <div className="muted" style={{ padding: 16 }}>
-            Нет предметов посещений (нет записей в visits)
-          </div>
-        ) : (
-          <>
-            <div className="visits-table-wrap">
-              <table className="visits-table">
-                <thead>
-                  <tr>
-                    <th>Дата</th>
-                    <th>Lecture ID</th>
-                    <th>Время присутствия</th>
-                    <th>Преподаватель ISU</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {loadingLectures ? (
-                    <tr>
-                      <td colSpan={4} className="muted">
-                        Загрузка...
-                      </td>
-                    </tr>
-                  ) : items.length === 0 ? (
-                    <tr>
-                      <td colSpan={4} className="muted">
-                        Нет данных
-                      </td>
-                    </tr>
-                  ) : (
-                    items.map((it) => (
-                      <tr key={`${it.lecture_id}_${it.date}`}>
-                        <td>{new Date(it.date).toLocaleString()}</td>
-                        <td>{it.lecture_id}</td>
-                        <td>{it.present_seconds ? formatSeconds(it.present_seconds) : 'Недостаточно наблюдений'}</td>
-                        <td>{it.teacher_isu ?? '-'}</td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="visits-footer">
-              <div className="pagination">
-                <button onClick={onPrev} disabled={page <= 1}>
-                  ‹ Prev
-                </button>
-                <div className="page-info">
-                  Страница {meta.page} из {totalPages} • Всего записей: {meta.total}
-                </div>
-                <button onClick={onNext} disabled={page >= totalPages}>
-                  Next ›
-                </button>
-              </div>
-
-              <div className="actions">
-                <button
-                  className="btn"
-                  onClick={() => {
-                    if (selected) loadLectures(selected, { resetPage: true })
-                  }}
-                >
-                  Обновить
-                </button>
-                <button
-                  className="btn ghost"
-                  onClick={() => {
-                    setDateFrom('')
-                    setDateTo('')
-                    setOrder('desc')
-                    setGapSeconds(1)
-                    setPageSize(20)
-                    if (selected) loadLectures(selected, { resetPage: true })
-                  }}
-                >
-                  Сбросить
-                </button>
-              </div>
-            </div>
-          </>
-        )}
-      </div>
-    </div>
-  )
-}
-
-
 export default function StudentsProfile() {
+  const user = useContext(AuthContext)?.user
+  const isu = user?.isu ?? user?.id
   return (
-    <div className="student-profile-page" style={{ maxWidth: 1000, margin: '0 auto', padding: 16 }}>
+    <div key={isu} className="student-profile-page" style={{ maxWidth: 1000, margin: '0 auto', padding: 16 }}>
       <h2>Профиль студента</h2>
       <StudentPersonalDetails />
       <PhotoStatusBadge />
       <StudentFacesUpload />
-      <StudentVisitsAnalytics />
+      {isu && <StudentVisitsAnalytics isu={isu} />}
     </div>
   )
 }

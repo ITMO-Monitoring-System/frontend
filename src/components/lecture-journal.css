@@ -1,0 +1,424 @@
+.lecture-journal {
+  --journal-padding: 14px;
+  --journal-muted: #586981;
+  --journal-border: #e2e8f0;
+
+  container: journal / inline-size;
+  background: #fff;
+  color: #17243b;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.journal-wide {
+  margin-top: 12px;
+  border: 1px solid var(--journal-border);
+  border-radius: 14px;
+}
+
+.journal-panel {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+
+.journal-panel .journal-list {
+  flex: 1 1 auto;
+  min-height: 96px;
+  overflow-y: auto;
+}
+
+.journal-controls {
+  display: grid;
+  flex: none;
+  gap: 8px;
+  padding: 10px var(--journal-padding);
+}
+
+.journal-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  font-size: 12px;
+  color: var(--journal-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.journal-summary strong {
+  color: #17243b;
+  font-size: 16px;
+  line-height: 1.35;
+}
+
+.journal-panel .journal-summary {
+  display: grid;
+  grid-template-columns: 1fr auto;
+}
+
+.journal-recency {
+  grid-column: 1;
+}
+
+.journal-outside {
+  grid-column: 2;
+  color: #95490b;
+  font-weight: 600;
+}
+
+.journal-scope,
+.journal-outside {
+  text-align: right;
+}
+
+.journal-quality {
+  grid-column: 1 / -1;
+  flex-basis: 100%;
+}
+
+.lecture-journal button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+  color: #475569;
+}
+
+.journal-search {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.journal-search input {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  border: 1px solid #d5deeb;
+  border-radius: 8px;
+  color: #17243b;
+  background: #fff;
+  padding: 7px 10px;
+  font: inherit;
+}
+
+.journal-search input::placeholder {
+  color: var(--journal-muted);
+}
+
+.journal-search button {
+  min-height: 34px;
+  flex: none;
+  color: #4338ca;
+  font-size: 12px;
+}
+
+.journal-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: #f1f5f9;
+}
+
+.journal-filters button {
+  flex: 1 0 auto;
+  min-height: 28px;
+  padding-inline: 5px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+
+.journal-group > button {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px var(--journal-padding);
+  border-block: 1px solid var(--journal-border);
+  background: #f6f8fc;
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+}
+
+.journal-group > button::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  margin: 0 4px 3px;
+  border-right: 1.5px solid;
+  border-bottom: 1.5px solid;
+  transform: rotate(45deg);
+}
+
+.journal-group > button[aria-expanded='false']::before {
+  margin-block: 0;
+  transform: rotate(-45deg);
+}
+
+.journal-group > button:hover {
+  background: #eef2ff;
+}
+
+.lecture-journal button:disabled {
+  color: #64748b;
+  cursor: default;
+}
+
+.journal-filters button[aria-pressed='true'] {
+  background: #fff;
+  color: #4338ca;
+  box-shadow: 0 1px 3px #1e293b22;
+}
+
+.journal-search button:enabled:hover {
+  text-decoration: underline;
+}
+
+.journal-filters button:enabled:hover {
+  color: #4338ca;
+  background: #f8fafc;
+}
+
+.lecture-journal .journal-list:focus-visible,
+.lecture-journal .journal-group > button:focus-visible {
+  outline: 2px solid #4f46e5;
+  outline-offset: -2px;
+}
+
+.journal-group > button strong {
+  color: #17243b;
+  font-size: 13px;
+}
+
+.journal-group > button span:last-child {
+  font-weight: 600;
+  margin-left: auto;
+}
+
+.journal-group ul {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.journal-student,
+.journal-columns {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) 88px;
+  grid-template-areas:
+    'mark name last'
+    'mark isu duration'
+    'mark status share';
+  align-items: center;
+  gap: 2px 7px;
+  padding: 8px var(--journal-padding);
+  font-size: 12px;
+  color: var(--journal-muted);
+}
+
+.journal-columns {
+  display: none;
+}
+
+.journal-student + .journal-student {
+  border-top: 1px solid #ecf0f5;
+}
+
+.journal-student:hover {
+  background: #fafbff;
+}
+
+.journal-mark {
+  grid-area: mark;
+  display: grid;
+  place-items: center;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  color: #64748b;
+}
+
+.journal-mark.recent,
+.journal-mark.recognized {
+  color: #07805b;
+}
+
+.journal-mark.stale {
+  color: #b45309;
+  font-size: 13px;
+}
+
+.journal-mark.missing {
+  color: #be123c;
+  font-size: 20px;
+}
+
+.journal-name {
+  grid-area: name;
+  font-size: 13px;
+  color: #17243b;
+  font-weight: 600;
+}
+
+.journal-isu {
+  grid-area: isu;
+  font-variant-numeric: tabular-nums;
+}
+
+.journal-status {
+  grid-area: status;
+}
+
+.journal-last {
+  grid-area: last;
+}
+
+.journal-duration {
+  grid-area: duration;
+}
+
+.journal-duration summary {
+  cursor: pointer;
+  text-decoration: underline dotted #94a3b8;
+  text-underline-offset: 3px;
+  list-style: none;
+}
+
+.journal-duration summary::-webkit-details-marker {
+  display: none;
+}
+
+.journal-duration small {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--journal-muted);
+}
+
+.journal-share {
+  grid-area: share;
+}
+
+.journal-share,
+.journal-last,
+.journal-duration {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: #334155;
+}
+
+.journal-sr {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.journal-note,
+.journal-notice {
+  padding: 10px var(--journal-padding);
+  font-size: 12px;
+  color: var(--journal-muted);
+}
+
+.journal-notice {
+  background: #fffbeb;
+  color: #92400e;
+}
+
+@container journal (width < 380px) {
+  .journal-search {
+    gap: 7px;
+  }
+}
+
+@container journal (width >= 640px) {
+  .journal-controls {
+    grid-template-columns: minmax(0, 1fr) minmax(310px, 42%);
+    align-items: center;
+  }
+
+  .journal-filters {
+    grid-column: 1 / -1;
+  }
+
+  .journal-student,
+  .journal-columns {
+    display: grid;
+    grid-template-columns: 18px minmax(0, 1fr) minmax(86px, 15%) 125px 108px 75px;
+    grid-template-areas:
+      'mark name isu last duration share'
+      'mark status isu last duration share';
+    column-gap: 12px;
+  }
+
+  .journal-columns {
+    grid-template-areas: none;
+    padding-block: 6px;
+    border-top: 1px solid var(--journal-border);
+    font-weight: 600;
+  }
+
+  .journal-columns span:first-child {
+    grid-column: 2;
+  }
+
+  .journal-columns span:nth-last-child(-n + 3) {
+    text-align: right;
+  }
+
+  .journal-name {
+    font-size: 14px;
+  }
+
+  .journal-share,
+  .journal-last,
+  .journal-duration {
+    font-size: 13px;
+  }
+}
+
+@media (width <= 900px) {
+  .journal-panel .journal-list {
+    max-height: 60dvh;
+  }
+
+  .journal-filters button,
+  .journal-group > button {
+    min-height: 38px;
+  }
+}
+
+@media (width <= 540px) {
+  .lecture-journal {
+    --journal-padding: 10px;
+  }
+
+  .journal-search input {
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .journal-group > button,
+  .journal-filters button {
+    transition: background-color 140ms;
+  }
+
+  .journal-group > button::before {
+    transition: transform 140ms;
+  }
+}

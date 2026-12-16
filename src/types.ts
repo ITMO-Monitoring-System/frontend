@@ -1,5 +1,7 @@
 export type Role = 'student' | 'teacher' | 'admin';
 
+export type Assessment = 'not_started' | 'provisional' | 'incomplete' | 'final';
+
 export interface User {
   id: string;
   role: Role;
@@ -8,7 +10,7 @@ export interface User {
 }
 
 export interface Detection {
-  group: any;
+  group?: string | null;
   id?: string;
   name?: string;
   score?: number;
@@ -54,6 +56,7 @@ export type Lecture = {
   department_codes: string[]
   status: 'scheduled' | 'running' | 'completed'
   date: string
+  time_zone?: string
   duration_minutes: number
   room: string
   camera: string
@@ -89,5 +92,35 @@ export type Face = {
   created_at?: string
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type WsMessage = FrameMessage | DetectionsMessage | any;
+export type WsMessage = FrameMessage | DetectionsMessage | {
+  lecture_id: number
+  run_id: string
+  request_id?: string
+  observed_at: string
+  user: NonNullable<Detection['user']>
+  group?: string | null
+};
+
+export type StudentVisit = {
+  lecture_id: number
+  date: string
+  duration_minutes: number
+  time_zone?: string
+  state: 'scheduled' | 'running' | 'stopping' | 'completed' | 'interrupted'
+  assessment: Assessment
+  issues: string[]
+  actual_duration_us: number | null
+  present_us: number
+  present_seconds: number
+  detection_count: number
+  last_seen_at: string | null
+}
+
+export type StudentVisitPage = {
+  isu: string
+  subject_id: number
+  server_now: string
+  gap_seconds: number
+  items: StudentVisit[]
+  meta: { page: number; page_size: number; total: number }
+}

@@ -1,6 +1,7 @@
-import React, { useContext } from 'react'
+import React, { useContext, useEffect } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { AuthProvider, AuthContext } from './contexts/AuthContext'
+import { AuthTokenStorage } from './services/authToken'
 import LoginPage from './pages/LoginPage'
 import RegisterPage from './pages/RegisterPage'
 import ConsentPage from './pages/ConsentPage'
@@ -24,10 +25,22 @@ const RequireAuth: React.FC<{ children: JSX.Element; adminOnly?: boolean }> = ({
 function Root() {
   const auth = useContext(AuthContext)
   const user = auth?.user
+  useEffect(() => {
+    if (!user || user.role === 'admin') return
+    // A login/logout in another tab must release the old role's component,
+    // pending requests and sockets before new data is displayed.
+    const changed = (event: StorageEvent) => {
+      if ((event.key === 'token' || event.key === null) && AuthTokenStorage.get() !== auth.token) {
+        window.location.reload()
+      }
+    }
+    window.addEventListener('storage', changed)
+    return () => window.removeEventListener('storage', changed)
+  }, [auth, user])
   if (!user) return null
-  if (user.role === 'teacher') return <LectureView />
+  if (user.role === 'teacher') return <LectureView key={user.id} />
   if (user.role === 'admin') return <AdminPanel />
-  return <StudentProfile />
+  return <StudentProfile key={user.id} />
 }
 
 export default function App() {

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useCallback, useImperativeHandle, forwardR
 import useCamera, { FULL_HD_HEIGHT, FULL_HD_WIDTH } from '../hooks/useCamera'
 import { CameraStream, canQueueJpeg, JPEG_QUEUE_BUDGET, JPEG_SINGLE_FRAME_LIMIT, isCameraStreamCancelled } from '../services/cameraStream'
 import type { CameraCaptureStats, CameraFrameResult, CameraFrameTiming, CameraStreamState } from '../services/cameraStream'
+import type { CameraStages } from '../services/cameraTrack'
 
 export type CameraSenderHandle = {
   prepare: (preferredLabel?: string) => Promise<void>
@@ -65,9 +66,8 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     openDevice, closeStream, ensurePermissionAndList,
     error: cameraError, getCurrentStream,
   } = useCamera(autoPreview)
-  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const [warning, setWarning] = useState('')
   const socketSourceRef = useRef<MediaStream | null>(null)
-  const measuredSessionsRef = useRef(new WeakSet<AbortSignal>())
   const mountedRef = useRef(false)
   const [connectionState, setConnectionState] = useState<CameraStreamState>('idle')
   const [fps, setFps] = useState(initialFps)
@@ -101,7 +101,9 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     setLocalError('')
   }, [activeDeviceId, devices, ensurePermissionAndList, openDevice, setActiveDeviceId])
 
-  const captureFrame = useCallback(async (socket: WebSocket, signal: AbortSignal, stats: CameraCaptureStats, timing: CameraFrameTiming) => {
+  // Compatibility path for browsers that cannot transfer track frames.
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const captureFrame = useCallback(async (socket: WebSocket, signal: AbortSignal, stats: CameraCaptureStats, timing: CameraFrameTiming, stages?: CameraStages) => {
     stats.capture_calls++
     const video = videoRef.current
     if (signal.aborted) { stats.skipped_aborted++; return }
@@ -117,26 +119,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
       settings.resizeMode !== 'none' ||
       video.videoWidth !== FULL_HD_WIDTH || video.videoHeight !== FULL_HD_HEIGHT
     ) throw new Error('Поток камеры перестал выдавать Full HD 1920×1080 без масштабирования')
-    if (!measuredSessionsRef.current.has(signal)) {
-      measuredSessionsRef.current.add(signal)
-      stats.video_frame_callback_supported = typeof video.requestVideoFrameCallback === 'function'
-      if (stats.video_frame_callback_supported) {
-        let callbackId = 0
-        let firstPresented: number | null = null
-        const observeFrame = (now: number, metadata: VideoFrameCallbackMetadata) => {
-          if (signal.aborted) return
-          firstPresented ??= metadata.presentedFrames
-          stats.video_frame_callbacks++
-          stats.video_first_frame_at_ms ??= now
-          stats.video_last_frame_at_ms = now
-          stats.video_frames_presented = Math.max(0, metadata.presentedFrames - firstPresented)
-          callbackId = video.requestVideoFrameCallback(observeFrame)
-        }
-        callbackId = video.requestVideoFrameCallback(observeFrame)
-        signal.addEventListener('abort', () => video.cancelVideoFrameCallback?.(callbackId), { once: true })
-      }
-    }
-    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) { stats.skipped_video_not_ready++; return }
+    if (video.paused || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) { stats.skipped_video_not_ready++; return }
     stats.buffered_amount_max = Math.max(stats.buffered_amount_max, socket.bufferedAmount)
     if (socket.readyState !== WebSocket.OPEN) { stats.skipped_socket_before_encode++; return }
     if (!canQueueJpeg(socket.bufferedAmount, Math.min(stats.jpeg_bytes_last || JPEG_QUEUE_BUDGET, JPEG_SINGLE_FRAME_LIMIT))) { stats.skipped_queue_before_encode++; return }
@@ -149,7 +132,8 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     if (!ctx) throw new Error('Не удалось подготовить изображение камеры')
     const captureInterrupted = () => {
       if (signal.aborted) { stats.skipped_aborted++; return true }
-      if (!stream.active || track.readyState !== 'live' || getCurrentStream() !== stream) {
+      if (!stream.active || track.readyState !== 'live' || getCurrentStream() !== stream ||
+          video.srcObject !== stream || (stages && stream.getVideoTracks()[0] !== track)) {
         stats.skipped_source_changed++
         return true
       }
@@ -161,14 +145,22 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     stats.encode_attempts++
     try {
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+      const drawn = performance.now()
       const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.85))
+      if (captureInterrupted()) return
       if (!blob) { stats.jpeg_empty++; return }
       stats.jpeg_encoded++
       stats.jpeg_bytes_total += blob.size
       stats.jpeg_bytes_last = blob.size
       stats.jpeg_bytes_max = Math.max(stats.jpeg_bytes_max, blob.size)
-      if (captureInterrupted()) return
+      const encoded = performance.now()
       bytes = await blob.arrayBuffer()
+      if (captureInterrupted()) return
+      if (stages) {
+        stages.draw_ms += drawn - capturedAt
+        stages.jpeg_ms += encoded - drawn
+        stages.buffer_ms += performance.now() - encoded
+      }
       stats.encode_completed++
     } catch (error) {
       if (captureInterrupted()) return
@@ -184,7 +176,9 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     stats.buffered_amount_max = Math.max(stats.buffered_amount_max, socket.bufferedAmount)
     if (socket.readyState !== WebSocket.OPEN) { stats.skipped_socket_after_encode++; return }
     if (!canQueueJpeg(socket.bufferedAmount, bytes.byteLength)) { stats.skipped_queue_after_encode++; return }
+    const sentAt = performance.now()
     socket.send(bytes)
+    if (stages) stages.send_ms += performance.now() - sentAt
     stats.frames_sent++
     timing.sent(stats.frames_sent, capturedAt)
     stats.bytes_sent += bytes.byteLength
@@ -217,7 +211,16 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
       if (runId) params.set('run_id', runId)
       return `${base}/ws/stream?${params}`
     },
-    capture: (socket, signal, stats, timing) => callbacksRef.current.captureFrame(socket, signal, stats, timing),
+    capture: (...args) => callbacksRef.current.captureFrame(...args),
+    getSource: () => {
+      const stream = getCurrentStream()
+      const track = stream?.getVideoTracks()[0]
+      const video = videoRef.current
+      if (stream?.active && track?.readyState === 'live' && video?.srcObject === stream) {
+        return { stream, track, video }
+      }
+    },
+    onWarning: message => { if (mountedRef.current) setWarning(message) },
     onMessage: (event, frame) => {
       if (typeof event.data !== 'string') return
       try {
@@ -260,6 +263,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   const stopCamera = useCallback(() => {
     preparation.current++
     controller.stop()
+    canvasRef.current = null
     closeStream(false)
   }, [controller, closeStream])
 
@@ -282,8 +286,8 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
   useEffect(() => {
     if (active === undefined) return
     if (active) void controller.start().catch(() => { /* Controller reports connection errors. */ })
-    else controller.stop()
-  }, [active, controller])
+    else stopCamera()
+  }, [active, controller, stopCamera])
 
   useImperativeHandle(ref, () => ({
     prepare: prepareCamera,
@@ -306,7 +310,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
     }
   }
 
-  const handleStopClick = () => { controller.stop(); setLocalError('') }
+  const handleStopClick = () => { stopCamera(); setLocalError('') }
 
   const handleRequestPermission = async () => {
     const generation = preparation.current
@@ -386,6 +390,8 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
         style={{ width: 0, height: 0, position: 'absolute', opacity: 0, pointerEvents: 'none' }}
       />
 
+      {warning && <div className="camera-error" role="status">{warning}</div>}
+
       {displayError && (
         <div className="camera-error" role="alert">
           {displayError}
@@ -401,7 +407,7 @@ const CameraSender = forwardRef<CameraSenderHandle, Props>(function CameraSender
       )}
 
       <div className="camera-sender-status">
-        {running ? `Отправка ${fps} fps` : connecting ? 'Подключение…' : 'Ожидание'}
+        {running ? `Цель отправки ${fps} fps` : connecting ? 'Подключение…' : 'Ожидание'}
         {cameraMode ? ' · камера готова' : ''}
         {running ? ' · WS подключён' : ''}
       </div>

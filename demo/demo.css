@@ -1,0 +1,194 @@
+.demo-header {
+  position: relative;
+  z-index: 20;
+  padding: 10px 24px;
+  min-height: 64px;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px 24px;
+  background: #fff;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.demo-header strong {
+  color: #4338ca;
+}
+
+.demo-header nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.demo-header button,
+.demo-header summary {
+  display: block;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  border-radius: 8px;
+  font: inherit;
+  font-weight: 550;
+  padding: 8px 10px;
+  color: #334155;
+  cursor: pointer;
+}
+
+.demo-header summary::-webkit-details-marker {
+  display: none;
+}
+
+.demo-header summary::after {
+  content: ' ▾';
+}
+
+.demo-header details div {
+  padding: 16px;
+  border: 1px solid #e2e8f0;
+  box-shadow: 0 12px 30px #17243b1a;
+  border-radius: 12px;
+  background: white;
+  position: absolute;
+  right: 24px;
+  margin-top: 6px;
+  max-width: calc(100% - 32px);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 335px;
+  font-size: 12px;
+}
+
+.demo-header details span,
+.demo-header details p {
+  margin: 0;
+  width: 100%;
+}
+
+.demo-header details span {
+  font-weight: 700;
+  margin-top: 8px;
+}
+
+.demo-mark {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #475569;
+}
+
+.demo-mark button {
+  background: #eef2ff;
+  color: #4338ca;
+  border: none;
+  font: inherit;
+  font-weight: 600;
+  padding: 7px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.demo-mark button:hover {
+  background: #e0e7ff;
+}
+
+.demo-header button:disabled {
+  color: #94a3b8;
+  cursor: default;
+}
+
+.demo-header button:hover:enabled,
+.demo-header summary:hover {
+  color: #4338ca;
+  background: #eef2ff;
+}
+
+.demo-header .demo-role {
+  color: #4338ca;
+  background: #eef2ff;
+  border-color: #e0e7ff;
+}
+
+.demo-help {
+  width: min(100%, 1000px);
+  display: flex;
+  flex-wrap: wrap;
+  margin: 0 auto;
+  padding: 18px 16px 0;
+  gap: 8px 20px;
+  color: #475569;
+  font-size: 13px;
+}
+
+.demo-help [role='status'] {
+  width: 100%;
+  color: #4338ca;
+}
+
+/* Keep account, credential and biometric forms out of the simulated profile. */
+.demo-student .student-profile-page > :not(h2, #student-visits) {
+  display: none;
+}
+
+.demo-student .student-profile-page > h2 {
+  margin-block: 0 12px;
+}
+
+@media (width <= 720px) {
+  .demo-header {
+    padding: 8px 12px;
+    gap: 6px;
+    justify-content: flex-start;
+  }
+
+  .demo-header details div {
+    left: 12px;
+  }
+
+  .demo-header nav {
+    order: 1;
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .demo-header > button {
+    margin-left: 0;
+    color: #4338ca;
+    background: transparent;
+    border: none;
+  }
+
+  .demo-header button,
+  .demo-header summary {
+    padding: 8px 3px;
+    text-align: center;
+    font-size: 12px;
+  }
+
+  .demo-header .demo-role {
+    margin-left: auto;
+    padding-inline: 6px;
+  }
+
+  .demo-header strong {
+    font-size: 11px;
+  }
+
+  .demo-student .demo-header strong {
+    max-width: 132px;
+    text-wrap: balance;
+  }
+
+  .demo-student .demo-header nav {
+    grid-template-columns: 1.15fr 1.15fr 0.8fr;
+  }
+
+  .demo-student .demo-header nav button {
+    font-size: 11px;
+  }
+}

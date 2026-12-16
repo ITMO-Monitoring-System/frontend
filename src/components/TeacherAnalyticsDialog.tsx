@@ -1,12 +1,14 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
-import TeacherAnalytics from './TeacherAnalytics';
+import TeacherAnalytics, { type AnalyticsContext } from './TeacherAnalytics';
 
 export default function TeacherAnalyticsDialog({
   onClose,
   previewControls,
+  context,
 }: {
   onClose: () => void;
   previewControls?: ReactNode;
+  context?: AnalyticsContext;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
 
@@ -42,7 +44,6 @@ export default function TeacherAnalyticsDialog({
         <div>
           <span>Кабинет преподавателя · Отчёты</span>
           <h2 id="teacher-analytics-title">Аналитика посещаемости</h2>
-          <p>Посещаемость по лекциям, группам и студентам за выбранный период.</p>
         </div>
         <button
           type="button"
@@ -55,7 +56,7 @@ export default function TeacherAnalyticsDialog({
       </header>
       <div className="teacher-analytics-body">
         {previewControls}
-        <TeacherAnalytics />
+        <TeacherAnalytics context={context} />
       </div>
     </dialog>
   );

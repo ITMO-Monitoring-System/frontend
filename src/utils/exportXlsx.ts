@@ -1,114 +1,146 @@
-function escapeCell(v: any) {
-  if (v === null || v === undefined) return ''
-  const s = String(v)
-  if (/[,"\n\r]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`
+import {
+  assessmentLabel,
+  formatActual,
+  formatPercent,
+  formatPresence,
+  GAP_SECONDS,
+  issuesLabel,
+  percentValue,
+} from './attendance.ts';
+import type { LectureJournal } from './journal.ts';
+import { formatSeen } from './lectureTime.ts';
+import { downloadCsv, intervalRule, type ExportCell } from './reportExport.ts';
+
+type SessionRow = {
+  id: string;
+  name: string;
+  presentUs: number;
+  lastSeen: string;
+  count: number;
+};
+
+type SessionInfo = {
+  lectureId: number;
+  runId: string | null;
+  zone: string;
+  rejected: number;
+  journal?: LectureJournal;
+};
+export type SessionDetail = SessionInfo & { rows: SessionRow[] };
+
+function sessionAssessment({ journal, rejected }: SessionInfo) {
+  if (
+    !journal ||
+    rejected ||
+    journal.gap_seconds !== GAP_SECONDS ||
+    journal.state !== 'completed'
+  ) {
+    return 'incomplete';
   }
-  return s
+  return journal.assessment;
 }
 
-// old function kept (exports arbitrary rows)
-export function exportAttendanceToXlsx(rows: any[], filename = 'export.csv') {
-  if (!rows || !Array.isArray(rows)) rows = []
-  let outName = filename
-  if (outName.toLowerCase().endsWith('.xlsx')) outName = outName.replace(/\.xlsx$/i, '.csv')
+const runColumns = [
+  'Лекция',
+  'Запуск',
+  'Часовой пояс',
+  'Отклонено результатов',
+  'Состояние занятия',
+  'Оценка запуска',
+  'Причины',
+  'Фактическая длительность (мкс)',
+  'Фактическая длительность',
+  'Разрыв до (сек)',
+  'ИСУ',
+  'ФИО',
+  'Наблюдений',
+  'Последняя отметка (RFC 3339)',
+  'Последний раз',
+  'Присутствие (мс)',
+  'Присутствие (мкс)',
+  'Присутствие',
+  'Доля времени (%)',
+  'Доля времени',
+];
 
-  if (rows.length === 0) {
-    const blob = new Blob([`\uFEFF`], { type: 'text/csv;charset=utf-8;' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = outName
-    a.click()
-    URL.revokeObjectURL(url)
-    return
-  }
-
-  const keys: string[] = []
-  rows.forEach(r => Object.keys(r).forEach(k => { if (!keys.includes(k)) keys.push(k) }))
-
-  const header = keys.join(',')
-  const lines = rows.map(r => keys.map(k => escapeCell(r[k])).join(','))
-  const csv = [header, ...lines].join('\r\n')
-  const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8;' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = outName
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  setTimeout(() => URL.revokeObjectURL(url), 5000)
+export function sessionRows(detail: SessionDetail): ExportCell[][] {
+  const { journal, zone, rejected, lectureId, runId, rows } = detail;
+  const assessment = sessionAssessment(detail);
+  const actual = journal?.actual_duration_us ?? null;
+  const issues = journal ? [...journal.issues] : ['missing_bounds'];
+  if (rejected) issues.push('rejected');
+  const meta = [
+    lectureId,
+    runId ?? '—',
+    zone,
+    rejected,
+    journal?.state ?? '—',
+    assessmentLabel(assessment),
+    issuesLabel(issues),
+    actual ?? '',
+    formatActual(actual),
+    journal?.gap_seconds ?? '',
+  ];
+  if (!rows.length) return [meta];
+  return rows.map((r) => {
+    const share = percentValue(r.presentUs, actual, assessment);
+    return [
+      ...meta,
+      r.id,
+      r.name,
+      r.count,
+      r.lastSeen,
+      formatSeen(r.lastSeen, journal?.scheduled_at ?? r.lastSeen, zone),
+      r.presentUs ? r.presentUs / 1000 : '',
+      r.presentUs,
+      formatPresence(r.presentUs, r.count),
+      share ?? '',
+      formatPercent(share),
+    ];
+  });
 }
 
-// NEW: export sessions attendance table
-// sessionAttendanceMap: Record<lectureId, Set<userId>>
-// usersById: Record<userId, displayName>
-export function exportSessionsToXlsx(sessionAttendanceMap: Record<string, Set<string>>, usersById: Record<string, string> = {}, filename = 'attendance_by_lecture.csv') {
-  // collect lecture ids in chronological-ish order of keys
-  const lectureIds = Object.keys(sessionAttendanceMap)
-  if (lectureIds.length === 0) {
-    const blob = new Blob([`\uFEFF`], { type: 'text/csv;charset=utf-8;' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filename
-    a.click()
-    URL.revokeObjectURL(url)
-    return
+export function exportAttendanceToXlsx(rows: SessionRow[], filename: string, info: SessionInfo) {
+  downloadCsv(
+    [
+      ['Охват', 'Распознанные за один завершённый запуск, включая вне списка'],
+      ['Фильтры', 'Без фильтров панели'],
+      ['Лекция', info.lectureId, 'Запуск', info.runId ?? '—'],
+      ['Оценка запуска', assessmentLabel(sessionAssessment(info))],
+      ['Расчёт', intervalRule],
+      runColumns,
+      ...sessionRows({ ...info, rows }),
+    ],
+    filename
+  );
+}
+
+export function exportSessionsToXlsx(
+  sessions: Record<string, Set<string>>,
+  names: Record<string, string>,
+  filename: string,
+  details: SessionDetail[]
+) {
+  const ids = Object.keys(sessions);
+  const students = new Set(Object.values(sessions).flatMap((group) => [...group]));
+  const rows: ExportCell[][] = [
+    ['Охват', 'Распознанные за завершённые запуски, открытые в этой вкладке, включая вне списка'],
+    ['Фильтры', 'Без фильтров панели'],
+    [
+      'Расчёт',
+      '1 — есть отметка. 0 — нет отметок в выбранных запусках. Это факты распознавания, включая неполные данные.',
+    ],
+    ['Доля времени', 'От фактической длительности каждого надёжного запуска отдельно'],
+    ['Расчёт длительности', intervalRule],
+    ['ФИО', 'ИСУ', ...ids.map((id) => 'lecture_' + id), 'Всего занятий с отметкой'],
+  ];
+  for (const isu of [...students].sort((a, b) =>
+    (names[a] || a).localeCompare(names[b] || b, 'ru')
+  )) {
+    const flags = ids.map((id) => Number(sessions[id].has(isu)));
+    rows.push([names[isu] || isu, isu, ...flags, flags.reduce((sum, flag) => sum + flag, 0)]);
   }
-
-  // collect all unique user ids across sessions
-  const userSet = new Set<string>()
-  lectureIds.forEach(lid => {
-    const s = sessionAttendanceMap[lid]
-    if (!s) return
-    s.forEach(id => userSet.add(id))
-  })
-
-  // if nobody found, create empty CSV
-  if (userSet.size === 0) {
-    const blob = new Blob([`\uFEFF`], { type: 'text/csv;charset=utf-8;' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filename
-    a.click()
-    URL.revokeObjectURL(url)
-    return
-  }
-
-  const users = Array.from(userSet).sort((a,b) => (usersById[a] || a).localeCompare(usersById[b] || b))
-
-  // build header: Name, lecture_1, lecture_2, ..., total
-  const header = ['Person', ...lectureIds.map(l => `lecture_${l}`), 'total']
-
-  const rows = users.map(uid => {
-    const row: any[] = []
-    row.push(usersById[uid] || uid)
-    let total = 0
-    lectureIds.forEach(lid => {
-      const set = sessionAttendanceMap[lid]
-      const present = set && set.has(uid) ? 1 : 0
-      row.push(present)
-      total += present
-    })
-    row.push(total)
-    return row
-  })
-
-  // convert to CSV
-  const csvLines = []
-  csvLines.push(header.map(escapeCell).join(','))
-  rows.forEach(r => csvLines.push(r.map(escapeCell).join(',')))
-  const csv = csvLines.join('\r\n')
-  const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8;' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  setTimeout(() => URL.revokeObjectURL(url), 5000)
+  rows.push([], runColumns);
+  for (const detail of details) rows.push(...sessionRows(detail));
+  downloadCsv(rows, filename);
 }

@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import './teacher-catalog.css';
+import { dateKey, formatSchedule } from '../utils/lectureTime';
 import { lectureStatus, type Lecture } from '../types';
 
 const sortLabels: Record<string, string> = {
@@ -61,12 +62,7 @@ export default function TeacherLectureList(props: Props) {
   ].filter((filter) => filter.label);
   const rows = props.lectures
     .filter((lecture) => {
-      const date = new Date(lecture.date);
-      const localDay = [
-        date.getFullYear(),
-        String(date.getMonth() + 1).padStart(2, '0'),
-        String(date.getDate()).padStart(2, '0'),
-      ].join('-');
+      const localDay = dateKey(lecture.date, lecture.time_zone);
       const searchable = [
         lecture.subject_name,
         lecture.room,
@@ -74,7 +70,7 @@ export default function TeacherLectureList(props: Props) {
         ...lecture.group_ids,
         ...lecture.department_codes,
         lectureStatus[lecture.status],
-        date.toLocaleDateString('ru-RU'),
+        localDay.split('-').reverse().join('.'),
       ]
         .join(' ')
         .toLocaleLowerCase('ru');
@@ -208,12 +204,7 @@ export default function TeacherLectureList(props: Props) {
           <article key={lecture.id} data-lecture-id={lecture.id}>
             <header>
               <h3>{lecture.subject_name}</h3>
-              <time dateTime={lecture.date}>
-                {new Date(lecture.date).toLocaleString('ru-RU', {
-                  dateStyle: 'medium',
-                  timeStyle: 'short',
-                })}
-              </time>
+              <time dateTime={lecture.date}>{formatSchedule(lecture.date, lecture.time_zone)}</time>
               <span className={'catalog-status ' + lecture.status}>
                 {props.syncingId === lecture.id
                   ? 'Обновляем статус…'
@@ -221,8 +212,8 @@ export default function TeacherLectureList(props: Props) {
               </span>
             </header>
             <dl>
-              <dt>Длительность</dt>
-              <dd>{lecture.duration_minutes ?? 90} мин</dd>
+              <dt>По расписанию</dt>
+              <dd>{lecture.duration_minutes ? lecture.duration_minutes + ' мин' : '—'}</dd>
               {lecture.room && (
                 <>
                   <dt>Аудитория</dt>
@@ -265,9 +256,14 @@ export default function TeacherLectureList(props: Props) {
               <button
                 className="btn primary"
                 disabled={props.busy || props.syncingId === lecture.id}
-                onClick={() => props.onStart(lecture, lecture.status === 'running'
-                  ? { action: 'join', runId: null }
-                  : { action: 'create' })}
+                onClick={() =>
+                  props.onStart(
+                    lecture,
+                    lecture.status === 'running'
+                      ? { action: 'join', runId: null }
+                      : { action: 'create' }
+                  )
+                }
               >
                 {lecture.status === 'running' ? 'Подключиться' : 'Запустить'}
               </button>

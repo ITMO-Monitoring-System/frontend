@@ -1,16 +1,13 @@
+import { CameraTrack } from './cameraTrack.ts'
+import type { CameraSource, CameraStages } from './cameraTrack.ts'
+import { JPEG_QUEUE_BUDGET, MAX_FRAME_AGE_MS } from './cameraFrames.ts'
+export { canQueueJpeg, JPEG_QUEUE_BUDGET, JPEG_SINGLE_FRAME_LIMIT } from './cameraFrames.ts'
+
 export type CameraStreamState = 'idle' | 'connecting' | 'sending' | 'error'
 
 export const CAMERA_STREAM_CONNECT_TIMEOUT_MS = 10_000
 export const CAMERA_SENDER_STATS_INTERVAL_MS = 10_000
 const CAMERA_SOURCE_LOSS_TIMEOUT_MS = 3_000
-
-export const JPEG_QUEUE_BUDGET = 850_000
-export const JPEG_SINGLE_FRAME_LIMIT = 4_000_000
-
-export function canQueueJpeg(buffered: number, bytes: number): boolean {
-  return bytes <= JPEG_SINGLE_FRAME_LIMIT &&
-    (buffered + bytes <= JPEG_QUEUE_BUDGET || buffered === 0)
-}
 
 export type CameraFrameResult = {
   sequence: number
@@ -21,7 +18,16 @@ export type CameraFrameResult = {
 
 // All times use the browser's monotonic clock; no clock synchronization is needed.
 export class CameraFrameTiming {
-  private pending = new Map<number, number>()
+  private pending = new Map<number, { capturedAt: number; sentAt: number }>()
+  private transport: number[] = []
+  private elapsed = { response_age_ms: 0, send_to_result_ms: 0, render_age_ms: 0 }
+  private late = 0
+  private rendered = 0
+  private generation = 0
+  private waiting = new Map<'visible' | 'focus' | 'resume', number>()
+
+  private recovery = { visible: null as number | null, focus: null as number | null, resume: null as number | null }
+
   private results: number[] = []
   private renders: number[] = []
   private responsesReceived = 0
@@ -30,33 +36,68 @@ export class CameraFrameTiming {
   private active = true
   private readonly limit = 256
 
+  // Only unfinished return measurements may cross a transport reconnect.
+  // Never reuse JPEG sequence numbers, pending responses or render callbacks.
+  inheritReturns(previous: CameraFrameTiming) {
+    this.waiting = new Map(previous.waiting)
+  }
+
+  returned(kind: 'visible' | 'focus' | 'resume') {
+    this.waiting.set(kind, performance.now())
+    this.recovery[kind] = null
+  }
+
   sent(sequence: number, capturedAt: number): void {
     this.expire()
     while (this.pending.size >= this.limit) {
       this.pending.delete(this.pending.keys().next().value!)
       this.expired++
     }
-    this.pending.set(sequence, capturedAt)
+    this.pending.set(sequence, { capturedAt, sentAt: performance.now() })
   }
 
   result(sequence: number): CameraFrameResult | undefined {
     this.expire()
-    const capturedAt = this.pending.get(sequence)
-    if (capturedAt === undefined) return
+    const pending = this.pending.get(sequence)
+    if (!pending) return
+    const { capturedAt, sentAt } = pending
+    const now = performance.now()
+    const generation = this.generation
+    this.elapsed.response_age_ms += now - capturedAt
+    this.elapsed.send_to_result_ms += now - sentAt
+    this.sample(this.transport, now - sentAt)
+    if (now - capturedAt >= MAX_FRAME_AGE_MS) this.late++
+    else for (const [kind, start] of this.waiting) {
+      if (capturedAt >= start) {
+        this.recovery[kind] = now - start
+        this.waiting.delete(kind)
+      }
+    }
     this.pending.delete(sequence)
     this.responsesReceived++
-    this.sample(this.results, performance.now() - capturedAt)
+    this.sample(this.results, now - capturedAt)
     let recorded = false
     const record = (update: () => void) => {
-      if (!this.active || recorded) return
+      if (!this.active || generation !== this.generation || recorded) return
       recorded = true
       update()
     }
     return {
       sequence, capturedAt,
-      markRendered: () => record(() => this.sample(this.renders, performance.now() - capturedAt)),
+      markRendered: () => record(() => {
+        this.rendered++
+        const age = performance.now() - capturedAt
+        this.elapsed.render_age_ms += age
+        this.sample(this.renders, age)
+      }),
       markDiscardedByAge: () => record(() => { this.discardedByAge++ }),
     }
+  }
+
+  flush(): void {
+    this.generation++
+    this.expired += this.pending.size
+    this.pending.clear()
   }
 
   reset(): void { this.active = false; this.pending.clear() }
@@ -66,9 +107,12 @@ export class CameraFrameTiming {
     const percentiles = (values: number[]) => {
       const sorted = [...values].sort((a, b) => a - b)
       const at = (p: number) => sorted.length ? sorted[Math.ceil(sorted.length * p) - 1] : null
-      return { samples: sorted.length, p50_ms: at(0.5), p95_ms: at(0.95) }
+      return { samples: sorted.length, p50_ms: at(0.5), p95_ms: at(0.95), p99_ms: at(0.99) }
     }
-    return { result: percentiles(this.results), overlay: percentiles(this.renders),
+    return { ...this.elapsed, result: percentiles(this.results), overlay: percentiles(this.renders),
+      transport: percentiles(this.transport), late_responses: this.late, fresh_renders: this.rendered,
+      first_fresh_visible_ms: this.recovery.visible, first_fresh_focus_ms: this.recovery.focus,
+      first_fresh_resume_ms: this.recovery.resume,
       responses_received: this.responsesReceived, discarded_by_age: this.discardedByAge,
       frames_without_response: this.expired + this.pending.size,
       pending_results: this.pending.size, expired_results: this.expired }
@@ -76,7 +120,7 @@ export class CameraFrameTiming {
 
   private expire(): void {
     const now = performance.now()
-    for (const [sequence, capturedAt] of this.pending) {
+    for (const [sequence, { capturedAt }] of this.pending) {
       if (now - capturedAt < 10_000) break
       this.pending.delete(sequence)
       this.expired++
@@ -137,7 +181,9 @@ type StreamOptions = {
   prepare: () => Promise<void>
   getUrl: () => string
   getSourceState?: () => 'current' | 'replacement' | 'missing'
-  capture: (socket: WebSocket, signal: AbortSignal, stats: CameraCaptureStats, timing: CameraFrameTiming) => Promise<void>
+  getSource?: () => CameraSource | undefined
+  onWarning?: (message: string) => void
+  capture: (socket: WebSocket, signal: AbortSignal, stats: CameraCaptureStats, timing: CameraFrameTiming, stages?: CameraStages) => Promise<void>
   onMessage: (event: MessageEvent, frame?: CameraFrameResult) => void
   onStateChange: (state: CameraStreamState) => void
   onError: (message: string) => void
@@ -149,6 +195,7 @@ type StreamOptions = {
 type StreamSession = {
   url: string | null
   socket: WebSocket | null
+  driver?: CameraTrack
   abort: AbortController
   interval: ReturnType<typeof setInterval> | null
   statsInterval: ReturnType<typeof setInterval> | null
@@ -223,6 +270,9 @@ export class CameraStream {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private state: CameraStreamState = 'idle'
   private fps = 5
+  private retriedReceiver = false
+  private recovery = { reconnects: 0, run_freezes: 0, run_resumes: 0, run_frozen_ms: 0 }
+  private previousTiming?: CameraFrameTiming
 
   constructor(options: StreamOptions) {
     this.options = options
@@ -236,7 +286,8 @@ export class CameraStream {
     const next = Math.max(1, Math.min(15, Math.round(fps)))
     if (next === this.fps) return
     this.fps = next
-    if (this.session && this.isRunning()) this.schedule(this.session)
+    if (this.session?.driver) this.session.driver.setFps(next)
+    else if (this.session && this.isRunning()) this.schedule(this.session)
   }
 
   start(): Promise<void> {
@@ -265,6 +316,13 @@ export class CameraStream {
       detach: () => {},
       serverError: '',
     }
+    if (recoverUrl === undefined) {
+      this.recovery = { reconnects: 0, run_freezes: 0, run_resumes: 0, run_frozen_ms: 0 }
+      this.retriedReceiver = false
+    } else if (this.previousTiming) {
+      session.timing.inheritReturns(this.previousTiming)
+    }
+    this.previousTiming = undefined
     this.session = session
     this.setState('connecting')
     const pending = Promise.resolve().then(() => this.open(session, recoverUrl))
@@ -278,6 +336,8 @@ export class CameraStream {
 
   stop(): void {
     this.disconnect()
+    this.previousTiming = undefined
+    this.retriedReceiver = false
     this.setState('idle')
   }
 
@@ -319,7 +379,12 @@ export class CameraStream {
         this.stop()
         return
       }
-      await withAbort(Promise.resolve().then(() => {
+      // Recovery reuses the already authorized source. It must not prompt again.
+      if (recoverUrl !== undefined && this.options.getSource && !this.options.getSource()) {
+        this.fail(session, new Error('Камера отключилась. Проверьте источник.'))
+        return
+      }
+      if (recoverUrl === undefined || !this.options.getSource) await withAbort(Promise.resolve().then(() => {
         this.assertCurrent(session)
         return this.options.prepare()
       }), session.abort.signal)
@@ -340,8 +405,12 @@ export class CameraStream {
         let frame: CameraFrameResult | undefined
         try {
           const payload = JSON.parse(event.data)
-          if (payload?.type === 'faces' && Number.isSafeInteger(payload.input_sequence)) {
-            frame = session.timing.result(payload.input_sequence)
+          if (payload?.type === 'faces') {
+            if (Number.isSafeInteger(payload.input_sequence)) frame = session.timing.result(payload.input_sequence)
+            if (frame || (!('input_sequence' in payload) && Array.isArray(payload.faces))) {
+              this.retriedReceiver = false
+              session.driver?.response()
+            }
           }
         } catch { /* Binary/legacy messages have no timing correlation. */ }
         this.options.onMessage(event, frame)
@@ -364,9 +433,33 @@ export class CameraStream {
 
       await this.waitForOpen(session, socket)
       this.assertCurrent(session)
+      if (recoverUrl !== undefined) this.recovery.reconnects++
       this.setState('sending')
+      this.assertCurrent(session)
       session.statsInterval = setInterval(() => this.sendStats(session), CAMERA_SENDER_STATS_INTERVAL_MS)
-      this.schedule(session, true)
+      if (this.options.getSource && typeof globalThis.document?.addEventListener === 'function') {
+        const source = this.options.getSource()
+        if (!source) throw new Error('Камера отключилась до начала отправки')
+        session.driver = new CameraTrack({
+          fallbackCapture: (signal, stages) => this.options.capture(socket, signal, session.captureStats, session.timing, stages),
+          recovery: this.recovery, source, socket, fps: this.fps, stats: session.captureStats, timing: session.timing,
+          signal: session.abort.signal,
+          valid: () => this.session === session && this.checkSource(session),
+          error: error => this.fail(session, error),
+          reconnect: () => {
+            if (this.retriedReceiver || this.options.reconnectDelayMs === undefined) return
+            this.retriedReceiver = true
+            this.fail(session, new Error('Нет ответа видеосервиса'), true)
+          },
+          warning: message => this.options.onWarning?.(message),
+          tick: busy => {
+            session.scheduler.ticks++
+            if (busy) session.scheduler.skipped_capture_busy++
+          },
+          started: () => { session.scheduler.capture_started++ },
+        })
+        session.driver.start()
+      } else this.schedule(session, true)
     } catch (error) {
       if (this.session === session) {
         this.fail(session, error, recoverUrl !== undefined && (!(error instanceof SocketClosed) || error.recoverable))
@@ -451,19 +544,27 @@ export class CameraStream {
     session.sourceLossTimer = null
   }
 
-  private sendStats(session: StreamSession): void {
+  private sendStats(session: StreamSession, final = false): void {
     const socket = session.socket
-    if (this.session !== session || session.abort.signal.aborted ||
+    if ((!final && this.session !== session) || (!final && session.abort.signal.aborted) ||
         session.openedAt === null || !socket || socket.readyState !== 1) return
     const now = performance.now()
     const stats = session.captureStats
     stats.buffered_amount_max = Math.max(stats.buffered_amount_max, socket.bufferedAmount || 0)
     const videoElapsed = stats.video_first_frame_at_ms === null ? 0 : now - stats.video_first_frame_at_ms
+    // A receiver that never drains must not accumulate text reports either.
+    if (!final && socket.bufferedAmount >= JPEG_QUEUE_BUDGET) {
+      session.scheduler.stats_send_errors++
+      return
+    }
+    const latency = session.timing.report()
+    const driver = session.driver?.report(final, latency)
     const report = {
-      type: 'camera_sender_stats', schema_version: 2, report_seq: session.reportSeq + 1,
+      ...driver, final_window: final,
+      type: 'camera_sender_stats', schema_version: driver ? 3 : 2, report_seq: session.reportSeq + 1,
       uptime_ms: now - session.openedAt, selected_fps: this.fps,
-      scheduler: { ...session.scheduler, capture_in_progress: session.capturing },
-      latency: session.timing.report(),
+      scheduler: { ...session.scheduler, capture_in_progress: driver?.source.encoding ?? session.capturing },
+      latency,
       capture: { ...stats,
         video_observation_ms: videoElapsed,
         video_fps: videoElapsed > 0 ? stats.video_frames_presented * 1000 / videoElapsed : null,
@@ -485,6 +586,7 @@ export class CameraStream {
     const url = session.url
     const delay = this.options.reconnectDelayMs
     if (recover && url !== null && delay !== undefined) {
+      this.previousTiming = session.timing
       this.setState('connecting')
       this.reconnectTimer = setTimeout(() => {
         this.reconnectTimer = null
@@ -500,9 +602,13 @@ export class CameraStream {
     if (session.interval !== null) clearInterval(session.interval)
     if (session.statsInterval !== null) clearInterval(session.statsInterval)
     this.clearSourceLossTimer(session)
-    session.timing.reset()
     session.detach()
     session.abort.abort()
+    if (session.driver) {
+      this.sendStats(session, true)
+      this.options.onWarning?.('')
+    }
+    session.timing.reset()
     const socket = session.socket
     if (socket && socket.readyState < 2) {
       try { socket.close(1000) } catch { /* The transport may already be closing. */ }

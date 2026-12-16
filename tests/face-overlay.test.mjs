@@ -4,7 +4,10 @@ import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
 import { CameraStream, canQueueJpeg, JPEG_QUEUE_BUDGET, JPEG_SINGLE_FRAME_LIMIT } from '../src/services/cameraStream.ts'
-import { addObservation, presenceLabel } from '../src/utils/lecturePresence.ts'
+import * as attendance from '../src/utils/attendance.ts'
+import * as presence from '../src/utils/lecturePresence.ts'
+import * as time from '../src/utils/lectureTime.ts'
+import * as journal from '../src/utils/journal.ts'
 
 // Execute the actual TSX components and their canvas effects with a deterministic
 // hook/timer host. No camera, browser permissions or network is needed for these tests.
@@ -41,6 +44,11 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
       if (!slots[i] || changed(slots[i].deps, deps)) slots[i] = { callback, deps }
       return slots[i].callback
     },
+    useMemo(factory, deps) {
+      const i = cursor++
+      if (!slots[i] || changed(slots[i].deps, deps)) slots[i] = { value: factory(), deps }
+      return slots[i].value
+    },
     useEffect(effect, deps) {
       const i = cursor++
       if (!slots[i] || changed(slots[i].deps, deps)) {
@@ -59,20 +67,46 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
     timers.set(id, { callback, at: now + delay })
     return id
   }
-  const window = {
+  const window = Object.assign(new EventTarget(), {
     location: { origin: 'https://example.test', protocol: 'https:', host: 'example.test' },
     devicePixelRatio: host.dpr ?? 1, setTimeout, clearTimeout: id => timers.delete(id),
     setInterval: setTimeout, clearInterval: id => timers.delete(id),
-    addEventListener() {}, removeEventListener() {}, scrollY: 0, scrollTo() {},
+    scrollY: 0, scrollTo() {},
     requestAnimationFrame: callback => setTimeout(callback, host.animationFrameMs ?? 0),
     cancelAnimationFrame: id => timers.delete(id),
-  }
+  })
   const modules = {
     react: hooks,
+    '../utils/lecturePresence': presence,
+    '../utils/attendance': attendance,
+    '../utils/lectureTime': time,
+    '../utils/journal': journal,
+    './LectureJournalTable': { default: 'LectureJournalTable', __esModule: true },
     'react/jsx-runtime': { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) },
     axios: { create: () => ({ interceptors: { request: { use() {} } } }) },
     './CameraSender': { default: 'CameraSender', __esModule: true },
     ...extraModules,
+  }
+  if (file.endsWith('LectureView.tsx')) {
+    // Unless a case supplies a journal, hold the roster request open so that the
+    // assertions exercise the independent fallback for live, verified events.
+    modules['../services/api'] = {
+      getLectureJournal: () => new Promise(() => {}),
+      getCompletedJournal: async (lecture_id, run_id) => ({
+        lecture_id, run: { run_id }, state: 'completed', assessment: 'final', issues: [],
+        actual_duration_us: 100_000_000, items: [], time_zone: 'Europe/Moscow',
+      }),
+      ...modules['../services/api'],
+    }
+    const source = readFileSync(new URL('../src/hooks/useLectureJournal.ts', import.meta.url), 'utf8')
+    const hook = ts.transpileModule(source, { compilerOptions: {
+      target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
+    } }).outputText
+    const exports = {}
+    vm.runInNewContext(hook, {
+      exports, require: name => modules[name], performance: { now: () => now }, window, AbortController,
+    })
+    modules['../hooks/useLectureJournal'] = exports
   }
   // Render the actual stateless workspace too, so refs and actions passed through
   // its slots remain visible to the deterministic camera/canvas test host.
@@ -87,7 +121,7 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
   })
   modules['./LectureWorkspace'] = workspaceExports
   const presentationComponents = new Set([
-    workspaceExports.default, workspaceExports.LectureAttendanceItem, workspaceExports.LectureVideoPlaceholder,
+    workspaceExports.default, workspaceExports.LectureVideoPlaceholder,
   ])
   const source = readFileSync(new URL(file, import.meta.url), 'utf8').replaceAll('import.meta.env', '({})')
   const compiled = ts.transpileModule(source, { compilerOptions: {
@@ -99,7 +133,7 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
     exports, require: name => modules[name] ?? {}, window, console, Date,
     performance: { now: () => now }, setTimeout, clearTimeout: window.clearTimeout,
     URLSearchParams, AbortController,
-    document: { createElement: () => canvas }, HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
+    document: Object.assign(new EventTarget(), { createElement: () => canvas }), HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
     WebSocket: host.WebSocket ?? { OPEN: 1 }, alert: host.alert ?? (() => {}),
     ResizeObserver: host.ResizeObserver,
   }, { filename: file })
@@ -131,6 +165,7 @@ function renderComponent(file, extraModules = {}, props = {}, host = {}) {
   return {
     strokes,
     canvas,
+    online: () => window.dispatchEvent(new Event('online')),
     camera: () => nodes.find(node => node.type === 'CameraSender').props,
     find: predicate => nodes.find(predicate)?.props,
     flush, renderOnly, flushEffects,
@@ -184,7 +219,6 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
       getRunObservations: (id, runId, signal) =>
         new Promise(resolve => reads.push({ id, runId, signal, resolve })),
     },
-    '../utils/lecturePresence': { addObservation, presenceLabel },
     '../utils/lectureStatusSync': { waitForLectureStatus: async () => true },
     '../utils/exportXlsx': {
       exportAttendanceToXlsx: rows => exports.push(JSON.parse(JSON.stringify(rows))),
@@ -272,7 +306,7 @@ test('attendance reconnect and retrying a failed stop preserve observations for 
   const late = button('Скачать .csv (сессия)').onClick()
   reads[4].resolve(completed)
   await late
-  assert.deepEqual(exports[0].map(row => [row.id, row.totalMs]), [['101', 10000], ['102', null], ['103', null]])
+  assert.deepEqual(exports[0].map(row => [row.id, row.presentUs]), [['101', 10000000], ['102', 0], ['103', 0]])
   const byLectures = button('Скачать .csv (по лекциям)').onClick()
   reads[5].resolve(completed)
   await byLectures
@@ -344,7 +378,6 @@ test('attendance and a pending session CSV stay with their lecture across catalo
       getRunObservations: (id, runId, signal) =>
         new Promise(resolve => reads.push({ id, runId, signal, resolve })),
     },
-    '../utils/lecturePresence': { addObservation, presenceLabel },
     '../utils/lectureStatusSync': { waitForLectureStatus: async () => true },
     '../utils/exportXlsx': {
       exportAttendanceToXlsx: rows => exports.push(Array.from(rows, row => row.id)),
@@ -394,9 +427,10 @@ test('attendance and a pending session CSV stay with their lecture across catalo
   assert.equal(count(), 1)
   back()
   visit(1)
-  assert.equal(count(), 1)
+  assert.equal(count(), 0, 'old events stay hidden until the run ID is verified')
   assert.equal(button('Остановить лекцию').disabled, true)
   await settle()
+  assert.equal(count(), 1)
   await button('Остановить лекцию').onClick()
   await settle()
   assert.equal(status(), 'Завершается')
@@ -417,9 +451,10 @@ test('attendance and a pending session CSV stay with their lecture across catalo
 
   back()
   visit(1)
-  assert.equal(count(), 2)
+  assert.equal(count(), 0, 'do not reuse a completed run before verification')
   assert.equal(status(), 'Остановлена')
   await settle()
+  assert.equal(count(), 2)
   assert.equal(csv().disabled, false)
   const abandoned = csv().onClick()
   back()
@@ -446,7 +481,6 @@ test('a timed-out final read allows the same stop to be retried after visiting a
       getRunObservations: (id, runId, signal) =>
         new Promise(resolve => reads.push({ id, runId, signal, resolve })),
     },
-    '../utils/lecturePresence': { addObservation, presenceLabel },
     '../utils/lectureStatusSync': { waitForLectureStatus: async () => true },
     '../utils/exportXlsx': {
       exportAttendanceToXlsx: rows => exports.push(Array.from(rows, row => row.id)),
@@ -1601,7 +1635,6 @@ test('full unmount after a timeout restores the exact run without camera or star
       getRunObservations: (id, run, signal) =>
         new Promise(resolve => reads.push({ id, run, signal, resolve })),
     },
-    '../utils/lecturePresence': { addObservation, presenceLabel },
     '../utils/lectureStatusSync': { waitForLectureStatus: async () => true },
     '../utils/exportXlsx': {
       exportAttendanceToXlsx: rows => exports.push(Array.from(rows, row => row.id)),
@@ -1748,7 +1781,6 @@ async function lectureActions(t, WebSocket) {
         return api.read(id, run, signal)
       },
     },
-    '../utils/lecturePresence': { addObservation, presenceLabel },
     '../utils/lectureStatusSync': { waitForLectureStatus: async () => true },
     '../utils/exportXlsx': {
       exportAttendanceToXlsx: rows => events.files.push(Array.from(rows, x => x.id)),
@@ -2138,11 +2170,88 @@ function disconnect(ui) {
   return ui.button(retryCamera).onClick
 }
 
-function denyResume(ui) {
+function denyResume(ui, reason) {
   const denied = ui.response(1)
   denied.data.can_resume = false
+  if (reason) denied.data.resume_block_reason = reason
   ui.api.check = () => denied
 }
+
+async function online(ui) {
+  ui.view.online()
+  ui.view.tick(0)
+  await ui.settle()
+}
+
+const archiveMessage = ui => ui.view.find(node =>
+  node.props.role === 'status' && /архив/i.test(node.props.children))?.children
+
+test('archive outages preserve a live sender until permission is actually revoked', async t => {
+  const ui = await localStream(t)
+  const { events, button, view } = ui
+  denyResume(ui, 'archive_unavailable')
+  await online(ui)
+  assert.match(archiveMessage(ui), /съёмка продолжается/i)
+  assert.equal(button(endLecture).disabled, false)
+  ui.api.check = id => ui.response(id)
+  await online(ui)
+  assert.equal(archiveMessage(ui), undefined)
+  ui.back()
+  denyResume(ui, 'archive_unavailable')
+  ui.card(1, 'Открыть')
+  await ui.settle()
+  assert.match(archiveMessage(ui), /съёмка продолжается/i)
+  assert.equal(events.releases, 0)
+  assert.equal(events.prepared, 1)
+  assert.equal(events.streams, 1)
+  assert.deepEqual(events.starts, [[1, runA]])
+  assert.equal(button(retryCamera), undefined)
+  denyResume(ui) // can_resume stays false, only the temporary exception disappeared.
+  await online(ui)
+  assert.equal(archiveMessage(ui), undefined)
+  assert.equal(events.releases, 1)
+  assert.equal(view.camera().getRunId(), runA)
+  assert.equal(button(endLecture).disabled, false)
+})
+
+test('a stream lost during an archive outage must wait for a fresh confirmation', async t => {
+  const ui = await localStream(t)
+  denyResume(ui, 'archive_unavailable')
+  await online(ui)
+  ui.view.camera().onStateChange('connecting')
+  ui.view.flush()
+  assert.equal(ui.events.releases, 1)
+  assert.match(archiveMessage(ui), /обновить/i)
+  assert.equal(ui.button(retryCamera), undefined)
+  assert.equal(ui.button(endLecture).disabled, false)
+  ui.api.check = id => ui.response(id)
+  await online(ui)
+  assert.equal(archiveMessage(ui), undefined)
+  assert.equal(ui.events.streams, 1)
+  await ui.button(retryCamera).onClick()
+  await ui.settle()
+  assert.equal(ui.events.streams, 2)
+  assert.deepEqual(ui.events.starts, [[1, runA]])
+})
+
+test('a fresh tab cannot join during an archive outage and recovery requires an explicit join', async t => {
+  const ui = await lectureActions(t)
+  denyResume(ui, 'archive_unavailable')
+  ui.card(1, 'Подключиться')
+  await ui.settle()
+  assert.match(archiveMessage(ui), /обновить/i)
+  assert.equal(ui.button('Подключиться').disabled, true)
+  assert.equal(ui.button(endLecture).disabled, false)
+  ui.api.check = id => ui.response(id)
+  await online(ui)
+  assert.equal(archiveMessage(ui), undefined)
+  assert.equal(ui.events.prepared, 0)
+  assert.deepEqual(ui.events.starts, [])
+  assert.equal(ui.button('Подключиться').disabled, false)
+  ui.button('Подключиться').onClick()
+  await ui.settle()
+  assert.deepEqual(ui.events.starts, [[1, runA]])
+})
 
 test('reopening a disconnected local run with can_resume=false cannot restart video', async t => {
   const ui = await localStream(t)
@@ -2492,4 +2601,84 @@ test('denial before the socket reports its disconnect cancels automatic recovery
   assert.equal(view.camera().disabled, true)
   assert.equal(button(endLecture).disabled, false)
   assert.deepEqual(events.ends, [])
+})
+
+test('late journal A after B, failure and retry cannot activate a camera or replace the selected roster', async t => {
+  const calls = []
+  const view = renderComponent('../src/components/LectureView.tsx', {
+    './TeacherLectureList': { default: 'TeacherLectureList', __esModule: true },
+    '../services/api': {
+      getLectureJournal: (id, run, signal) => {
+        const gate = deferred()
+        calls.push({id, run, signal, ...gate})
+        return gate.promise
+      },
+    },
+    axios: {
+      create: () => ({ interceptors: { request: { use() {} } }, get: async url => snapshot(url) }),
+    },
+  })
+  t.after(() => view.unmount())
+  const settle = async () => { await new Promise(resolve => setImmediate(resolve)); view.flush() }
+  const open = id => { view.find(node => node.type === 'TeacherLectureList').onOpen({ id }); view.flush() }
+  const roster = () => view.find(node => node.type === 'LectureJournalTable')?.journal
+  const data = lecture_id => ({ data: { lecture_id, scope:'lecture', state:'scheduled', run:null, groups:[],items:[] } })
+  open(1)
+  await settle()
+  assert.equal(view.camera().autoPreview,false)
+  view.find(node => node.props.className === 'btn workspace-back').onClick()
+  view.flush()
+  open(2)
+  await settle()
+  assert.equal(calls[0].signal.aborted,true)
+  calls[1].reject(new Error('503'))
+  await settle()
+  assert.equal(roster(),undefined)
+  view.find(node => node.type === 'button' && node.props.children === 'Повторить').onClick()
+  view.flush()
+  calls[2].resolve(data(2))
+  await settle()
+  assert.equal(roster().lecture_id,2)
+  calls[0].resolve(data(1))
+  await settle()
+  assert.equal(roster().lecture_id,2)
+  assert.deepEqual(calls.map(c=>[c.id,c.run]),[[1,undefined],[2,undefined],[2,undefined]])
+  assert.equal(view.camera().autoPreview,false)
+})
+
+test('300 seconds of silence rechecks one subscription and restores the missing HTTP observation', async t => {
+  const sockets = []
+  class Socket {
+    static OPEN = 1
+    readyState = 1
+    constructor() { sockets.push(this) }
+    close() {}
+    send(text) {
+      const request = JSON.parse(text)
+      if (request.action === 'subscribe') this.onmessage({ data: JSON.stringify({ ...request, type: 'subscribed' }) })
+    }
+  }
+  const ui = await lectureActions(t, Socket)
+  const { api, events, view, settle } = ui
+  api.read = (id,run) => {
+    const saved = ui.saved(id,run)
+    saved.data.state='running'
+    if (events.saved.length === 1) saved.data.observations = []
+    return saved
+  }
+  ui.card(1,'Подключиться')
+  await settle()
+  const count = () => view.find(node => node.props.className === 'badge').children
+  assert.equal(count(),0)
+  view.tick(299999)
+  assert.equal(events.saved.length,1)
+  view.tick(1001)
+  await settle()
+  assert.equal(count(),1)
+  assert.equal(events.saved.length,2)
+  assert.equal(sockets.length,1)
+  assert.equal(events.starts.length,1)
+  assert.equal(events.streams,1)
+  assert.equal(events.prepared,1)
+  assert.equal(events.ends.length,0)
 })

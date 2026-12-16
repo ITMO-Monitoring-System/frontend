@@ -20,7 +20,7 @@ type NativeCameraSettings = MediaTrackSettings & {
 
 const stopTracks = (stream: MediaStream) => stream.getTracks().forEach(track => track.stop())
 
-function waitForVideoFrame(video: HTMLVideoElement, track: MediaStreamTrack): Promise<void> {
+function waitForVideoFrame(video: HTMLVideoElement, track: MediaStreamTrack, signal: AbortSignal): Promise<void> {
   if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth && video.videoHeight) {
     return Promise.resolve()
   }
@@ -31,12 +31,17 @@ function waitForVideoFrame(video: HTMLVideoElement, track: MediaStreamTrack): Pr
       video.removeEventListener('loadeddata', check)
       video.removeEventListener('resize', check)
       track.removeEventListener('ended', onEnded)
+      signal.removeEventListener('abort', onAbort)
     }
     const check = () => {
       if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth && video.videoHeight) {
         cleanup()
         resolve()
       }
+    }
+    const onAbort = () => {
+      cleanup()
+      reject(new Error('Открытие камеры отменено'))
     }
     const onEnded = () => {
       cleanup()
@@ -50,6 +55,7 @@ function waitForVideoFrame(video: HTMLVideoElement, track: MediaStreamTrack): Pr
     video.addEventListener('loadeddata', check)
     video.addEventListener('resize', check)
     track.addEventListener('ended', onEnded)
+    signal.addEventListener('abort', onAbort, { once: true })
     check()
   })
 }
@@ -60,6 +66,7 @@ export default function useCamera(autoOpen = true) {
   const verifiedStreamRef = useRef<MediaStream | null>(null)
   const getCurrentStream = useCallback(() => verifiedStreamRef.current, [])
   const openedDeviceIdRef = useRef('')
+  const waitingForFrame = useRef<AbortController | null>(null)
   const openRequestRef = useRef(0)
   const openingRef = useRef<{ deviceId: string; promise: Promise<MediaStream> } | null>(null)
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
@@ -69,6 +76,8 @@ export default function useCamera(autoOpen = true) {
 
   const closeStream = useCallback((resetDevice = true) => {
     openRequestRef.current += 1
+    waitingForFrame.current?.abort()
+    waitingForFrame.current = null
     openingRef.current = null
     if (streamRef.current) {
       stopTracks(streamRef.current)
@@ -136,8 +145,15 @@ export default function useCamera(autoOpen = true) {
         streamRef.current = stream
         openedDeviceIdRef.current = requestedDeviceId
         video.srcObject = stream
-        const firstFrame = waitForVideoFrame(video, track)
-        await Promise.all([video.play(), firstFrame])
+        const wait = new AbortController()
+        waitingForFrame.current = wait
+        try {
+          const firstFrame = waitForVideoFrame(video, track, wait.signal)
+          await Promise.all([Promise.resolve().then(() => video.play()), firstFrame])
+        } finally {
+          wait.abort()
+          if (waitingForFrame.current === wait) waitingForFrame.current = null
+        }
         if (requestId !== openRequestRef.current) {
           throw new Error('Открытие камеры отменено')
         }
@@ -202,6 +218,7 @@ export default function useCamera(autoOpen = true) {
       if (!hasLabels) {
         const tempStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
         stopTracks(tempStream)
+        if (requestId !== openRequestRef.current) return []
       }
       const updatedDevices = await navigator.mediaDevices.enumerateDevices()
       if (requestId !== openRequestRef.current) return []

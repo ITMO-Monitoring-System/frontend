@@ -1,7 +1,17 @@
+import { checkJournal, type LectureJournal } from '../utils/journal';
 import axios, { type AxiosProgressEvent } from 'axios';
-import type { TeacherReport } from '../utils/teacherReport';
+import type { TeacherReport, ReportLecture } from '../utils/teacherReport';
 import { AuthTokenStorage } from './authToken';
-import type { Department, Detection, Face, Group, Lecture, Practice, Subject, User } from '../types';
+import type {
+  Department,
+  Detection,
+  Face,
+  Group,
+  Lecture,
+  Practice,
+  Subject,
+  User,
+} from '../types';
 
 const API_BASE = (import.meta.env.VITE_API_BASE?.trim() || window.location.origin).replace(
   /\/$/,
@@ -255,7 +265,7 @@ export const listLecturesByTeacher = (
 
 export const startLecture = async (
   lectureId?: string,
-  body: any = { durable: true, auto_delete: false }
+  body: Record<string, unknown> = { durable: true, auto_delete: false }
 ) => {
   const lid = lectureId ?? `lec-${Date.now()}`;
   return api.post(`/api/lectures/${encodeURIComponent(lid)}/start`, body);
@@ -263,7 +273,7 @@ export const startLecture = async (
 
 export const endLecture = async (
   lectureId: string,
-  body: any = { if_unused: false, if_empty: false }
+  body: Record<string, unknown> = { if_unused: false, if_empty: false }
 ) => {
   return api.post(`/api/lectures/${encodeURIComponent(lectureId)}/end`, body);
 };
@@ -376,9 +386,10 @@ export const listAttendanceForLecture = (lectureId: string) =>
 
 export const healthCheck = () => api.get('/api/health');
 
-export const getVisitSubjects = () =>
+export const getVisitSubjects = (signal?: AbortSignal) =>
   api.get<{ isu: string; subjects: Array<{ id: number; name: string }> }>(
-    '/api/visits/lectures/subjects'
+    '/api/visits/lectures/subjects',
+    { signal, timeout: 15_000 }
   );
 
 export const getVisitLecturesBySubject = (
@@ -389,25 +400,22 @@ export const getVisitLecturesBySubject = (
     order?: 'asc' | 'desc';
     page?: number;
     page_size?: number;
-    gap_seconds?: number;
-  }
+  },
+  signal?: AbortSignal
 ) =>
-  api.get<{
-    isu: string;
-    items: Array<{
-      date: string;
-      lecture_id: number;
-      present_seconds: number;
-      teacher_isu?: string;
-    }>;
-    meta: { page: number; page_size: number; total: number };
-    subject_id: number;
-  }>(`/api/visits/lectures/${encodeURIComponent(String(subjectId))}`, { params });
-
-export const getTeacherSubjects = () =>
-  api.get<{ subjects: Array<{ id: number; name: string }>; teacher_isu: string }>(
-    '/api/visits/teacher/subjects'
+  api.get<import('../types').StudentVisitPage>(
+    `/api/visits/lectures/${encodeURIComponent(String(subjectId))}`,
+    { params, signal, timeout: 15_000 }
   );
+
+export const getTeacherSubjects = (signal?: AbortSignal) =>
+  api.get<{ subjects: Array<{ id: number; name: string }>; teacher_isu: string }>(
+    '/api/visits/teacher/subjects',
+    { signal }
+  );
+
+type TeacherAssessment = Omit<ReportLecture, 'date' | 'groups' | 'lecture_id'>;
+type AttendanceSnapshot = Pick<TeacherReport, 'gap_seconds' | 'server_now'>;
 
 export const getTeacherLecturesBySubject = (
   subjectId: number,
@@ -419,19 +427,44 @@ export const getTeacherLecturesBySubject = (
     page_size?: number;
   }
 ) =>
-  api.get<{
-    items: Array<{ date: string; lecture_id: number }>;
-    meta: { page: number; page_size: number; total: number };
-    subject_id: number;
-    teacher_isu: string;
-  }>(`/api/visits/teacher/${encodeURIComponent(String(subjectId))}/lectures`, { params });
+  api.get<
+    AttendanceSnapshot & {
+      items: Array<TeacherAssessment & { date: string; lecture_id: number }>;
+      meta: { page: number; page_size: number; total: number };
+      subject_id: number;
+      teacher_isu: string;
+    }
+  >(`/api/visits/teacher/${encodeURIComponent(String(subjectId))}/lectures`, { params });
 
 export const getLectureGroups = (lectureId: number) =>
-  api.get<{ groups: Array<{ group_code: string }>; lecture_id: number }>(
-    `/api/visits/teacher/${encodeURIComponent(String(lectureId))}/groups`
+  api.get<
+    AttendanceSnapshot &
+      TeacherAssessment & { groups: Array<{ group_code: string }>; lecture_id: number }
+  >(`/api/visits/teacher/${encodeURIComponent(String(lectureId))}/groups`);
+
+export async function getLectureJournal(lectureId: number, runId?: string, signal?: AbortSignal) {
+  const result = await api.get<LectureJournal>(
+    `/api/visits/teacher/lectures/${lectureId}/journal`,
+    {
+      params: runId === undefined ? undefined : { run_id: runId },
+      signal,
+      timeout: 8000,
+    }
   );
+  checkJournal(result.data, lectureId, runId);
+  return result;
+}
+
+export async function getCompletedJournal(lectureId: number, runId: string, signal: AbortSignal) {
+  const { data } = await getLectureJournal(lectureId, runId, signal);
+  if (data.state !== 'completed' || !['final', 'incomplete'].includes(data.assessment)) {
+    throw new Error('Сервер ещё не подтвердил итог журнала. Повторите выгрузку после завершения.');
+  }
+  return data;
+}
 
 export type RunObservation = {
+  request_id?: string | null;
   lecture_id: number;
   run_id: string;
   observed_at: string;
@@ -443,7 +476,7 @@ export const getRunObservations = (lectureId: number, runId: string, signal?: Ab
   api.get<{
     lecture_id: number;
     run_id: string;
-    state: 'running' | 'completed' | 'interrupted';
+    state: 'running' | 'stopping' | 'completed' | 'interrupted';
     rejected_count?: number;
     observations: RunObservation[];
   }>(`/api/visits/teacher/lectures/${lectureId}/runs/${encodeURIComponent(runId)}/observations`, {
@@ -454,27 +487,33 @@ export const getRunObservations = (lectureId: number, runId: string, signal?: Ab
 export const getLectureGroupStudents = (
   lectureId: number,
   groupCode: string,
-  params?: { page?: number; page_size?: number; gap_seconds?: number }
+  params?: { page?: number; page_size?: number }
 ) =>
-  api.get<{
-    group_code: string;
-    items: Array<{
-      isu: string;
-      last_name: string;
-      first_name: string;
-      patronymic: string;
-      present_seconds: number;
-    }>;
-    lecture_id: number;
-    meta: { page: number; page_size: number; total: number };
-  }>(
+  api.get<
+    AttendanceSnapshot &
+      TeacherAssessment & {
+        group_code: string;
+        items: Array<{
+          isu: string;
+          last_name: string;
+          first_name: string;
+          patronymic: string | null;
+          present_us: number;
+          detection_count: number;
+          last_seen_at: string | null;
+          present_seconds: number;
+        }>;
+        lecture_id: number;
+        meta: { page: number; page_size: number; total: number };
+      }
+  >(
     `/api/visits/teacher/${encodeURIComponent(String(lectureId))}/${encodeURIComponent(groupCode)}/students`,
     { params }
   );
 
 export const getTeacherReport = (
   subjectId: number,
-  params: { date_from: string; date_to: string; gap_seconds: number },
+  params: { date_from: string; date_to: string; gap_seconds?: number },
   signal?: AbortSignal
 ) =>
   api.get<TeacherReport>(`/api/visits/teacher/${encodeURIComponent(String(subjectId))}/report`, {

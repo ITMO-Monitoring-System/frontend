@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
-import { lectureStatus, type Lecture } from '../types'
+import type { Lecture } from '../types'
+import { formatSchedule } from '../utils/lectureTime'
 import './lecture-workspace.css'
 
 type Props = {
@@ -10,10 +11,11 @@ type Props = {
   camera: ReactNode
   actions: ReactNode
   reports: ReactNode
+  analytics: ReactNode
   video: ReactNode
   attendance: ReactNode
-  attendanceCount: number
-  onClear: () => void
+  timer: string
+  timeZone?: string
 }
 
 export function LectureVideoPlaceholder() {
@@ -38,48 +40,6 @@ export function LectureVideoPlaceholder() {
   )
 }
 
-export function LectureAttendanceItem({
-  name,
-  patronymic,
-  isu,
-  group,
-  duration,
-  presence,
-  lastSeen,
-}: {
-  name: string
-  patronymic?: string
-  isu: string
-  group?: string
-  duration: string
-  presence: string
-  lastSeen: string
-}) {
-  return (
-    <div className="detected-item">
-      <div className="detected-person">
-        <div className="detected-avatar" aria-hidden="true">
-          {name.trim().charAt(0).toUpperCase()}
-        </div>
-        <div>
-          <strong>
-            {name}
-            {patronymic && <span className="detected-patronymic"> {patronymic}</span>}
-          </strong>
-          <p>
-            ИСУ {isu} <span>·</span> {group ?? 'Группа не указана'}
-          </p>
-        </div>
-      </div>
-      <div className="detected-presence">
-        <strong>{duration}</strong>
-        <span>{presence}</span>
-      </div>
-      <p className="detected-last-seen">Последнее появление: {lastSeen}</p>
-    </div>
-  )
-}
-
 export default function LectureWorkspace({
   hidden,
   lecture,
@@ -88,10 +48,11 @@ export default function LectureWorkspace({
   camera,
   actions,
   reports,
+  analytics,
   video,
   attendance,
-  attendanceCount,
-  onClear,
+  timer,
+  timeZone,
 }: Props) {
   return (
     <section className="lecture-workspace" hidden={hidden} aria-label="Открытая лекция">
@@ -103,18 +64,19 @@ export default function LectureWorkspace({
           <div className="workspace-title-row">
             <h1 title={lecture?.subject_name}>{lecture?.subject_name ?? 'Лекция не выбрана'}</h1>
             {lecture && (
-              <span className={'workspace-badge ' + lecture.status}>
-                {syncing ? 'Обновляем статус…' : lectureStatus[lecture.status]}
+              <span className={'workspace-badge ' + lecture.status} role="timer">
+                {timer}
               </span>
             )}
+            {syncing && <small role="status">Обновляем статус…</small>}
           </div>
           {lecture && (
             <details key={lecture.id} className="workspace-info">
               <summary>
                 <span className="workspace-date">
-                  {new Date(lecture.date).toLocaleString('ru-RU', { dateStyle: 'long', timeStyle: 'short' })}
+                  По расписанию · {formatSchedule(lecture.date, timeZone)}
                   {' · '}
-                  {lecture.duration_minutes ?? 90} мин
+                  {lecture.duration_minutes ? lecture.duration_minutes + ' мин' : '—'}
                 </span>
                 {lecture.room && <span className="workspace-room">Ауд. {lecture.room}</span>}
                 <span className="workspace-more">О лекции</span>
@@ -144,6 +106,7 @@ export default function LectureWorkspace({
             </details>
           )}
         </div>
+        {analytics}
       </header>
 
       <section className="workspace-controls" aria-label="Камера и управление лекцией">
@@ -155,31 +118,13 @@ export default function LectureWorkspace({
         <section className="workspace-video" aria-label="Видеопоток">
           <div className="video-frame large">{video}</div>
         </section>
-        <aside className="detected-panel" aria-label="Распознанные студенты">
-          <div className="detected-header">
-            <div>
-              <h2>
-                Распознанные <span className="badge">{attendanceCount}</span>
-              </h2>
-              <p>За текущий запуск лекции</p>
-            </div>
-            <button className="btn ghost" onClick={onClear} disabled={attendanceCount === 0}>
-              Очистить
-            </button>
-          </div>
-          <div
-            className="detected-list"
-            tabIndex={attendanceCount ? 0 : undefined}
-            role="region"
-            aria-label="Список распознанных студентов"
-          >
-            {attendance}
-          </div>
+        <aside className="detected-panel" aria-label="Журнал лекции">
+          {attendance}
         </aside>
       </div>
 
-      <section className="workspace-reports" aria-label="Отчёты и аналитика">
-        <h2>Отчёты и аналитика</h2>
+      <section className="workspace-reports" aria-label="Выгрузка CSV">
+        <h2>Выгрузка CSV</h2>
         <div className="workspace-report-actions">{reports}</div>
       </section>
     </section>

@@ -263,16 +263,6 @@
   min-height: 0;
 }
 
-.detected-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: var(--card);
-  padding: 12px;
-  border-radius: 10px;
-  box-shadow: var(--shadow);
-}
-
 .badge {
   background: #eef2ff;
   color: var(--accent);
@@ -280,25 +270,6 @@
   border-radius: 999px;
   font-weight: 700;
   font-size: 13px;
-}
-
-.detected-list {
-  background: var(--card);
-  padding: 8px;
-  border-radius: 10px;
-  overflow-y: auto;
-  box-shadow: var(--shadow);
-  flex: 1;
-  min-height: 0;
-}
-
-.detected-item {
-  padding: 10px;
-  border-bottom: 1px solid #f1f5f9;
-}
-
-.detected-item:last-child {
-  border-bottom: none;
 }
 
 .muted {

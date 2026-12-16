@@ -11,7 +11,8 @@
     "format": "prettier --write \"src/**/*.{ts,tsx,js,jsx,json,css,md}\"",
     "preview": "vite preview",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
-    "test:camera": "node --experimental-strip-types --test tests/camera-stream.test.mjs"
+    "test:camera": "node --experimental-strip-types --test tests/camera-stream.test.mjs",
+    "demo": "node demo/server.mjs"
   },
   "dependencies": {
     "axios": "^1.4.0",
@@ -34,12 +35,16 @@
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-prettier": "^5.5.4",
     "eslint-plugin-react-hooks": "^7.0.1",
+    "eslint-plugin-react-refresh": "^0.5.7",
+    "globals": "^17.13.0",
     "postcss": "^8.5.6",
     "prettier": "^3.7.4",
     "stylelint": "^16.26.1",
     "stylelint-config-standard": "^39.0.1",
     "stylelint-config-tailwindcss": "^1.0.0",
     "typescript": "~5.9.3",
-    "vite": "^7.2.4"
+    "typescript-eslint": "^8.71.2",
+    "vite": "^7.2.4",
+    "ws": "^8.23.1"
   }
 }
