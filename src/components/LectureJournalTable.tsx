@@ -31,7 +31,6 @@ type Props = {
   isu?: string;
   query?: string;
   onQueryChange?: (value: string) => void;
-  onReset?: () => void;
   onRefresh?: () => void;
 };
 
@@ -68,7 +67,7 @@ const Student = memo(function Student({
   scheduled,
   zone,
   presentUs,
-  share,
+  percent,
   count,
   wide,
 }: {
@@ -79,16 +78,66 @@ const Student = memo(function Student({
   scheduled: string;
   zone: string;
   presentUs: number | null;
-  share: string;
+  percent: number | null;
   count: number;
   wide: boolean;
 }) {
   const [symbol, text] = symbols[status];
+  const share = formatPercent(percent);
   const label = status === 'missing' && !wide ? 'Нет отметок' : text;
   const reason =
     count === 1
       ? 'Есть только одна отметка'
       : 'Нет двух разных моментов распознавания в пределах 15 минут одного запуска';
+  if (wide) {
+    return (
+      <li className="journal-entry">
+        <details>
+          <summary className="journal-line">
+            <span className={'journal-mark ' + status} title={label} role="img" aria-label={label}>
+              {symbol}
+            </span>
+            <span className="journal-name">
+              {name}
+              <small>ИСУ {isu}</small>
+            </span>
+            <span className="journal-last">
+              <span className="journal-field">Последняя отметка </span>
+              {formatSeen(lastSeen, scheduled, zone)}
+            </span>
+            <span className="journal-duration">
+              <span className="journal-field">Присутствие </span>
+              {presentUs === null ? '—' : formatPresence(presentUs, count)}
+            </span>
+            <span className="journal-share">
+              <span className="journal-field">Доля времени </span>
+              {percent != null && (
+                <span className="report-bar" aria-hidden="true">
+                  <i style={{ width: percent + '%' }} />
+                </span>
+              )}
+              {share}
+            </span>
+          </summary>
+          <div className="journal-extra">
+            <strong>{label}</strong> · Отметок — {count}
+            {!!count &&
+              (presentUs === null
+                ? ' · Длительность неизвестна'
+                : presentUs
+                  ? ' · Присутствие ' + exactSeconds(presentUs) + ' с'
+                  : ' · ' + reason)}
+            {lastSeen && (
+              <span>
+                Последняя отметка · {new Date(lastSeen).toLocaleString('ru-RU', { timeZone: zone })}{' '}
+                · {zone}
+              </span>
+            )}
+          </div>
+        </details>
+      </li>
+    );
+  }
   return (
     <li className="journal-student">
       <span className={'journal-mark ' + status} role="img" aria-label={label}>
@@ -143,7 +192,6 @@ export default memo(function LectureJournalTable({
   isu,
   query,
   onQueryChange,
-  onReset,
   onRefresh,
 }: Props) {
   const id = useId();
@@ -179,7 +227,6 @@ export default memo(function LectureJournalTable({
   function reset() {
     setFilter('all');
     (onQueryChange ?? setSearch)('');
-    onReset?.();
   }
 
   return (
@@ -199,8 +246,10 @@ export default memo(function LectureJournalTable({
                   : 'В списке пока нет отметок'}
             </span>
           )}
-          {journal.outside_count > 0 && (
-            <span className="journal-outside">Вне списка — {journal.outside_count}</span>
+          {(wide || journal.outside_count > 0) && (
+            <span className={journal.outside_count ? 'journal-outside' : undefined}>
+              Вне списка — {journal.outside_count}
+            </span>
           )}
           {result.filtered && <span role="status">Найдено {result.found}</span>}
           <span
@@ -222,9 +271,11 @@ export default memo(function LectureJournalTable({
             value={query ?? search}
             onChange={(event) => (onQueryChange ?? setSearch)(event.currentTarget.value)}
           />
-          <button type="button" onClick={reset} disabled={!result.filtered && !onReset}>
-            Сбросить фильтры
-          </button>
+          {!wide && (
+            <button type="button" onClick={reset} disabled={!result.filtered}>
+              Сбросить фильтры
+            </button>
+          )}
           {!wide && onRefresh && (
             <button type="button" onClick={onRefresh}>
               Обновить
@@ -284,10 +335,10 @@ export default memo(function LectureJournalTable({
             )}
             <div className="journal-columns" aria-hidden="true">
               <span>Студент</span>
-              <span>ИСУ</span>
-              <span>Последний раз</span>
+              {!wide && <span>ИСУ</span>}
+              <span>{wide ? 'Последняя отметка' : 'Последний раз'}</span>
               <span>Присутствие</span>
-              <span>Доля</span>
+              <span>{wide ? 'Доля времени' : 'Доля'}</span>
             </div>
             {result.groups.map(({ code, total, recognized, rows }) => {
               const expanded = !collapsed.has(code);
@@ -324,9 +375,7 @@ export default memo(function LectureJournalTable({
                               presentUs={
                                 legacy || assessment === 'not_started' ? null : item.present_us
                               }
-                              share={formatPercent(
-                                percentValue(item.present_us, actual, assessment)
-                              )}
+                              percent={percentValue(item.present_us, actual, assessment)}
                               count={item.detection_count}
                               wide={wide}
                             />
@@ -340,9 +389,9 @@ export default memo(function LectureJournalTable({
             })}
             {roster.recognized > 0 && !legacy && (
               <div className="journal-note">
-                Нажмите на длительность, чтобы увидеть точное время. Если есть лишь одна отметка или
-                между разными отметками одного запуска больше {GAP_SECONDS / 60} минут, данных для
-                оценки мало.
+                Нажмите на {wide ? 'строку' : 'длительность'}, чтобы увидеть точное время. Если есть
+                лишь одна отметка или между разными отметками одного запуска больше{' '}
+                {GAP_SECONDS / 60} минут, данных для оценки мало.
               </div>
             )}
           </>

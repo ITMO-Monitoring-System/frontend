@@ -1,3 +1,4 @@
+import { AttendanceMatrix, OverviewCharts } from './AttendanceOverview';
 import { memo, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   exactSeconds,
@@ -11,6 +12,7 @@ import {
   assessmentReason,
   collator,
   reportCoverage,
+  type attendanceWeeks,
   reportBuckets,
   statusLabels,
   studentName,
@@ -37,6 +39,23 @@ export type PeriodView = Filters & {
   descending: boolean;
   config: AttendanceConfig;
 };
+export function PeriodSelector({ view, select }: { view: View; select: (view: View) => void }) {
+  return (
+    <select
+      value={view}
+      aria-label="Вид отчёта"
+      data-focus="view"
+      onChange={(e) => select(e.target.value as View)}
+    >
+      {(Object.keys(views) as View[]).map((id) => (
+        <option key={id} value={id}>
+          {views[id]}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 const headings: Record<Exclude<View, 'summary'>, string[]> = {
   lectures: ['Лекция', 'Длительность', 'Группы', 'Распознано', 'Достигли порога'],
   groups: [
@@ -84,15 +103,15 @@ export function PeriodSettings({
     onApply(next);
   }
   return (
-    <details className="report-settings">
-      <summary>
+    <section className="report-settings">
+      <b>
         Настройки расчёта · пороги {config.presentThreshold}/{config.partialThreshold}% ·{' '}
         {config.gapSeconds === GAP_SECONDS ? (
           'разрыв до 15 минут'
         ) : (
           <strong>Что если · разрыв до {config.gapSeconds} с</strong>
         )}
-      </summary>
+      </b>
       <form key={JSON.stringify(config)} onSubmit={apply} className="report-settings-form">
         <label>
           Основной порог, %
@@ -142,7 +161,7 @@ export function PeriodSettings({
           {error}
         </p>
       )}
-    </details>
+    </section>
   );
 }
 
@@ -172,60 +191,66 @@ function TimeShare({ summary }: { summary: ReturnType<typeof summarizeAttendance
 
 const Coverage = memo(function Coverage({
   report,
-  summary,
-}: {
-  report: TeacherReport;
-  summary: boolean;
-}) {
+  zones,
+  preliminary,
+}: Pick<Props, 'report' | 'zones' | 'preliminary'>) {
   const { final, excluded, reasons } = reportCoverage(report.lectures);
-  const causes = [...reasons].map(([reason, n]) => (
-    <span key={reason}>
-      {reason} · {n}
-    </span>
-  ));
   return (
     <div className="report-coverage">
       <strong>
-        В итогах · {final} из {report.lectures.length} занятий
+        В итогах {final} из {report.lectures.length} занятий
       </strong>
-      {excluded > 0 &&
-        (summary ? (
-          <>
-            <span>Вне итогов · {excluded}</span>
-            {causes}
-          </>
-        ) : (
-          <details>
-            <summary>Вне итогов · {excluded} · Причины</summary>
-            {causes}
-          </details>
-        ))}
+      {report.lectures.some((l) => l.assessment === 'incomplete') && (
+        <span className="matrix-quality">Неполные данные</span>
+      )}
+      {(preliminary || report.lectures.some((l) => l.assessment === 'provisional')) && (
+        <span className="matrix-quality">Предварительно</span>
+      )}
+      {!!excluded && (
+        <details className="report-reasons">
+          <summary>Вне итогов · {excluded} · Причины</summary>
+          {[...reasons].map(([reason, n]) => (
+            <span key={reason}>
+              {reason} · {n}
+            </span>
+          ))}
+        </details>
+      )}
+      <details className="report-zone">
+        <summary>Об отчёте</summary>
+        <span>
+          {preliminary && 'Промежуточный отчёт · '}Даты и недели по местному времени площадки ·{' '}
+          {zones} · Состав групп на сегодня
+        </span>
+      </details>
     </div>
   );
 });
 
-const PeriodSummary = memo(function PeriodSummary({
+function PeriodSummary({
   report,
   rules,
-}: {
-  report: TeacherReport;
-  rules: ReportRules;
-}) {
+  state,
+  change,
+  navigate,
+  openJournal,
+  openWeek,
+  search,
+}: Props & { search: ReactNode }) {
   const total = summarizeAttendance(report.items, rules);
-  const weeks = reportBuckets(report, 'weeks').filter((w) => w.finalCount);
+
   return (
     <section className="report-summary" aria-label="Сводка за период">
-      <h3 className="report-section-title">Сводка за период</h3>
       <div className="report-metrics">
         <div>
-          <span>Распознано хотя бы раз</span>
-          <strong>{ratio(total.recognized, total.total)}</strong>
-          <small>ожидаемых пар студент–лекция · {formatPercent(total.recognition, [])}</small>
+          <span>Достигли порога {rules.config.presentThreshold}%</span>
+          <strong>{formatPercent(total.attendance, [])}</strong>
+          <small>{ratio(total.present, total.total)} посещений</small>
         </div>
         <div>
-          <span>Достигли порога {rules.config.presentThreshold}%</span>
-          <strong>{ratio(total.present, total.total)}</strong>
-          <small>ожидаемых пар студент–лекция · {formatPercent(total.attendance, [])}</small>
+          <span>Распознано хотя бы раз</span>
+          <strong>{formatPercent(total.recognition, [])}</strong>
+          <small>{ratio(total.recognized, total.total)} посещений</small>
         </div>
         <div>
           <span>Доля времени присутствия</span>
@@ -239,7 +264,7 @@ const PeriodSummary = memo(function PeriodSummary({
             {formatPercent(total.timeShare, [])}
           </strong>
           <small>
-            Измерено пар · {total.measured}. Без измерения · {total.unmeasured}
+            Измерено {total.measured} · Без измерения {total.unmeasured}
           </small>
         </div>
         <div>
@@ -248,38 +273,53 @@ const PeriodSummary = memo(function PeriodSummary({
           <small>Мало данных · {total.total ? total.lowData : '—'}</small>
         </div>
       </div>
-      <p className="report-hint">
-        Уникальных студентов с отметкой · {ratio(total.recognizedStudents, total.students)}. Доля
-        времени — сумма измеренного присутствия, делённая на сумму фактических длительностей этих
-        пар. Пары без отметок или без положительного интервала учитываются в количестве ожидаемых.
-      </p>
-      {!!weeks.length && (
-        <section className="report-weekly" aria-label="Посещаемость по неделям">
-          <h4>Динамика по неделям · достигли порога</h4>
-          <div className="report-week-list">
-            {weeks.map((week) => {
-              const s = summarizeAttendance(week.rows, rules);
-              return (
-                <div key={week.key} className="report-week">
-                  <span>с {week.key.split('-').reverse().join('.')}</span>
-                  <div className="report-bar" aria-hidden="true">
-                    <i style={{ width: (s.attendance ?? 0) + '%' }} />
-                  </div>
-                  <strong>{formatPercent(s.attendance, [])}</strong>
-                  <small>{ratio(s.present, s.total)}</small>
-                </div>
-              );
-            })}
-          </div>
-          <p className="report-hint">
-            Доля ожидаемых пар студент–лекция с присутствием от {rules.config.presentThreshold}%.
-            Начало недели — понедельник по местному времени каждой площадки.
-          </p>
-        </section>
-      )}
+      <OverviewCharts
+        report={report}
+        rules={rules}
+        openWeek={openWeek}
+        selectGroup={(group) => navigate({ group: state.group === group ? '' : group })}
+        allGroups={() => navigate({ view: 'groups', group: '', descending: false })}
+      />
+      <details className="report-explainer">
+        <summary>
+          Как считаются показатели · Студентов с отметкой{' '}
+          {ratio(total.recognizedStudents, total.students)}
+        </summary>
+        <p>
+          {total.measured > 0 && (
+            <>
+              Присутствие {exactSeconds(total.presentUs)} с из {exactSeconds(total.actualUs)}{' '}
+              с.{' '}
+            </>
+          )}
+          Одно ожидаемое посещение — один студент на одной лекции, даже если он состоит в двух
+          группах. В итогах только завершённые занятия с полными данными. Доля времени — сумма
+          измеренного присутствия, делённая на сумму фактических длительностей этих посещений. Пары
+          без отметок или без положительного интервала учитываются в количестве ожидаемых.
+        </p>
+        <p>
+          На графике и в сравнении групп показана доля ожидаемых посещений с присутствием от{' '}
+          {rules.config.presentThreshold}%. Начало недели — понедельник по местному времени
+          площадки. Разрыв линии означает, что итоговых данных нет.
+        </p>
+        <p>
+          В матрице цвет определяется порогами {rules.config.presentThreshold}% и{' '}
+          {rules.config.partialThreshold}%. Для занятий вне итогов показаны только известные отметки
+          и время. «Без отметок» не подтверждает пропуск.
+        </p>
+      </details>
+      <AttendanceMatrix
+        report={report}
+        rules={rules}
+        search={search}
+        searching={!!state.query}
+        page={state.page}
+        turnPage={(page) => change({ page })}
+        openJournal={openJournal}
+      />
     </section>
   );
-});
+}
 
 function ReportRow({
   id,
@@ -328,23 +368,19 @@ function ReportRow({
 
 type Props = {
   state: PeriodView;
+  zones: string;
+  preliminary: boolean;
   report: TeacherReport;
   rules: ReportRules;
   change: (patch: Partial<PeriodView>) => void;
   navigate: (patch: Partial<PeriodView>) => void;
   reset: () => void;
-  openJournal: (id: number, item?: AttendanceRow) => void;
+  openJournal: (id: number, item?: AttendanceRow, focus?: string) => void;
+  openWeek: (week: ReturnType<typeof attendanceWeeks>[number]) => void;
 };
 
-export default function TeacherPeriod({
-  state,
-  report,
-  rules,
-  change,
-  navigate,
-  reset,
-  openJournal,
-}: Props) {
+export default function TeacherPeriod(props: Props) {
+  const { state, report, rules, change, navigate, reset, openJournal } = props;
   const { view, page, descending, status, query } = state;
   const table = useRef<HTMLTableElement>(null);
   const byId = useMemo(() => new Map(report.lectures.map((l) => [l.lecture_id, l])), [report]);
@@ -373,41 +409,35 @@ export default function TeacherPeriod({
     table.current?.focus({ preventScroll: true });
     table.current?.scrollIntoView({ block: 'start' });
   }
+  const search = (
+    <input
+      type="search"
+      aria-label="Поиск по ФИО или ИСУ"
+      placeholder="ФИО или ИСУ"
+      value={query}
+      onChange={(e) => change({ query: e.target.value })}
+    />
+  );
   return (
     <>
-      <div className="report-toolbar">
-        <div className="report-tabs" role="group" aria-label="Вид отчёта">
-          {(Object.keys(views) as View[]).map((id) => (
-            <button
-              className="report-btn"
-              key={id}
-              aria-pressed={view === id}
-              onClick={() => view !== id && navigate({ view: id, status: '', descending: false })}
-            >
-              {views[id]}
+      <Coverage report={report} zones={props.zones} preliminary={props.preliminary} />
+      {(view !== 'summary' || (!report.lectures.length && !query)) && (
+        <div className="report-toolbar">
+          <h3>{views[view]}</h3>
+          {search}
+          {view !== 'summary' && (
+            <button className="report-btn" onClick={() => change({ descending: !descending })}>
+              {byDate
+                ? descending
+                  ? 'Сначала новые'
+                  : 'Сначала старые'
+                : descending
+                  ? 'Я → А'
+                  : 'А → Я'}
             </button>
-          ))}
+          )}
         </div>
-        <input
-          type="search"
-          aria-label="Поиск по ФИО или ИСУ"
-          placeholder="ФИО или ИСУ"
-          value={query}
-          onChange={(e) => change({ query: e.target.value })}
-        />
-        {view !== 'summary' && (
-          <button className="report-btn" onClick={() => change({ descending: !descending })}>
-            {byDate
-              ? descending
-                ? 'Сначала новые'
-                : 'Сначала старые'
-              : descending
-                ? 'Я → А'
-                : 'А → Я'}
-          </button>
-        )}
-      </div>
-      {report.lectures.length > 0 && <Coverage report={report} summary={view === 'summary'} />}
+      )}
       {state.config.gapSeconds !== GAP_SECONDS && (
         <p className="report-variant">
           Что если · разрыв до {state.config.gapSeconds} с. Журнал использует стандартные 15 минут.
@@ -441,8 +471,8 @@ export default function TeacherPeriod({
           </p>
         </>
       )}
-      {view === 'summary' && report.lectures.length ? (
-        <PeriodSummary report={report} rules={rules} />
+      {view === 'summary' && (report.lectures.length || query) ? (
+        <PeriodSummary {...props} search={search} />
       ) : rows.length === 0 || view === 'summary' ? (
         <div className="report-empty">
           {state.group || state.isu || state.assessment || status || query
