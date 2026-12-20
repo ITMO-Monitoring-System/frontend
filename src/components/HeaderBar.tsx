@@ -25,7 +25,7 @@ export default function HeaderBar() {
         {/* centered title */}
         <div className="header-center">ITMO Monitoring System</div>
 
-        {/* actions on the right */}
+        {auth?.user?.role === 'teacher' && <div id="teacher-navigation" />}
         <div className="header-actions">
           {auth?.user ? <div className="header-user" title={userLabel}>{userLabel}</div> : null}
           <button className="logout-btn" onClick={handleLogout} aria-label="Выйти из аккаунта">

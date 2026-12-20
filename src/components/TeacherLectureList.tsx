@@ -1,9 +1,11 @@
-import { useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import './teacher-catalog.css';
-import { dateKey, formatSchedule } from '../utils/lectureTime';
+import { dateKey, formatTime, siteZone } from '../utils/lectureTime';
 import { lectureStatus, type Lecture } from '../types';
 
 const sortLabels: Record<string, string> = {
+  schedule: 'По расписанию',
   newest: 'Сначала новые',
   oldest: 'Сначала ранние',
   subject: 'По предмету',
@@ -23,6 +25,7 @@ type Props = {
   activeId: number | null;
   syncingId: number | null;
   onRetry: () => void;
+  onAnalytics: (lecture?: Lecture) => void;
   onCreate: () => void;
   onOpen: (lecture: Lecture) => void;
   onEdit: (lecture: Lecture) => void;
@@ -30,24 +33,139 @@ type Props = {
   onStart: (lecture: Lecture, intent: StartIntent) => void;
 };
 
+const tabs = ['Все', 'Сегодня', 'Предстоящие', 'Прошедшие'] as const;
+const pageSize = 7;
+
 export default function TeacherLectureList(props: Props) {
   const [query, setQuery] = useState('');
   const [subject, setSubject] = useState('');
   const [day, setDay] = useState('');
-  const [order, setOrder] = useState('newest');
+  const [order, setOrder] = useState('schedule');
+  const [tab, setTab] = useState<(typeof tabs)[number]>('Все');
+  const [page, setPage] = useState(1);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [expanded, setExpanded] = useState<number | null>(null);
+  const [menu, setMenu] = useState<{ id: number; above: boolean } | null>(null);
+  const [host, setHost] = useState<HTMLElement | null>(null);
+  // The standalone demo mounts the catalog without the application header.
+  const attach = useCallback((element: HTMLElement | null) => {
+    if (element) setHost(element.ownerDocument.getElementById('teacher-navigation'));
+  }, []);
   const filterToggle = useRef<HTMLButtonElement>(null);
-  const openForm = (button: HTMLButtonElement, lecture?: Lecture) => {
-    // Safari doesn't focus buttons on pointer clicks. Give the dialog a return target.
-    button.focus({ preventScroll: true });
-    if (lecture) props.onEdit(lecture);
-    else props.onCreate();
+  const menuButton = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (!menu) return;
+    const dismiss = (e: PointerEvent) => {
+      if (!menuButton.current?.parentElement?.contains(e.target as Node)) setMenu(null);
+    };
+    document.addEventListener('pointerdown', dismiss);
+    return () => document.removeEventListener('pointerdown', dismiss);
+  }, [menu]);
+  const resetPage = () => {
+    setPage(1);
+    setExpanded(null);
+    setMenu(null);
   };
-  const searchTerm = query.trim().toLocaleLowerCase('ru');
+  const reset = () => {
+    resetPage();
+    setTab('Все');
+    setQuery('');
+    setSubject('');
+    setDay('');
+    setOrder('schedule');
+  };
   const subjects = new Map(
     props.lectures.map((lecture) => [lecture.subject_id, lecture.subject_name])
   );
-  const activeFilters = [
+  const search = query.trim().toLocaleLowerCase('ru');
+  const now = new Date();
+  const localDays = new Map<string, string>();
+  const rows = props.lectures
+    .flatMap((lecture) => {
+      if (subject && String(lecture.subject_id) !== subject) return [];
+      const zone = lecture.time_zone || siteZone;
+      const date = dateKey(lecture.date, zone);
+      if (day && date !== day) return [];
+      const today = localDays.get(zone) ?? dateKey(now, zone);
+      localDays.set(zone, today);
+      const start = Date.parse(lecture.date);
+      const past =
+        lecture.status === 'completed' ||
+        (lecture.status === 'scheduled' &&
+          start + lecture.duration_minutes * 60000 <= now.getTime());
+      const rank = lecture.status === 'running' ? 0 : past ? 2 : 1;
+      if (
+        (tab === 'Сегодня' && date !== today) ||
+        (tab === 'Прошедшие' && !past) ||
+        (tab === 'Предстоящие' && rank !== 1)
+      )
+        return [];
+      const fullDate = date.split('-').reverse().join('.');
+      if (
+        search &&
+        ![
+          lecture.subject_name,
+          lecture.room,
+          lecture.camera,
+          ...lecture.group_ids,
+          ...lecture.department_codes,
+          lectureStatus[lecture.status],
+          fullDate,
+          date,
+        ]
+          .join(' ')
+          .toLocaleLowerCase('ru')
+          .includes(search)
+      )
+        return [];
+      return [{ lecture, rank, start, zone, date, today, fullDate }];
+    })
+    .sort((a, b) => {
+      const byDate = a.start - b.start || a.lecture.id - b.lecture.id;
+      if (order === 'schedule') return a.rank - b.rank || (a.rank === 2 ? -byDate : byDate);
+      if (order === 'subject')
+        return a.lecture.subject_name.localeCompare(b.lecture.subject_name, 'ru') || -byDate;
+      return order === 'oldest' ? byDate : -byDate;
+    });
+  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+  const current = Math.min(page, pages);
+  const offset = (current - 1) * pageSize;
+  const firstPage = Math.max(1, Math.min(current - 3, pages - 6));
+  const turn = (n: number) => {
+    setPage(n);
+    setExpanded(null);
+    setMenu(null);
+    window.scrollTo(0, 0);
+  };
+  const navigation = (
+    <nav className="catalog-nav" aria-label="Кабинет преподавателя">
+      <button
+        aria-current="page"
+        onClick={() => {
+          reset();
+          window.scrollTo(0, 0);
+        }}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1" />
+        </svg>
+        Мои лекции
+      </button>
+      <button
+        aria-haspopup="dialog"
+        onClick={(e) => {
+          e.currentTarget.focus({ preventScroll: true });
+          props.onAnalytics();
+        }}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 3v17h17M9 15V9M14 15V4M19 15v-3" />
+        </svg>
+        Аналитика
+      </button>
+    </nav>
+  );
+  const applied = [
     {
       key: 'subject',
       label: subject && (subjects.get(Number(subject)) || 'Недоступный предмет'),
@@ -56,126 +174,32 @@ export default function TeacherLectureList(props: Props) {
     { key: 'day', label: day.split('-').reverse().join('.'), clear: () => setDay('') },
     {
       key: 'order',
-      label: order !== 'newest' && sortLabels[order],
-      clear: () => setOrder('newest'),
+      label: order !== 'schedule' && sortLabels[order],
+      clear: () => setOrder('schedule'),
     },
-  ].filter((filter) => filter.label);
-  const rows = props.lectures
-    .filter((lecture) => {
-      const localDay = dateKey(lecture.date, lecture.time_zone);
-      const searchable = [
-        lecture.subject_name,
-        lecture.room,
-        lecture.camera,
-        ...lecture.group_ids,
-        ...lecture.department_codes,
-        lectureStatus[lecture.status],
-        localDay.split('-').reverse().join('.'),
-      ]
-        .join(' ')
-        .toLocaleLowerCase('ru');
-      return (
-        (!day || day === localDay) &&
-        (!subject || String(lecture.subject_id) === subject) &&
-        searchable.includes(searchTerm)
-      );
-    })
-    .sort((a, b) => {
-      if (order === 'subject') {
-        const byName = a.subject_name.localeCompare(b.subject_name, 'ru');
-        if (byName) return byName;
-      }
-      const byDate = Date.parse(b.date) - Date.parse(a.date) || b.id - a.id;
-      return order === 'oldest' ? -byDate : byDate;
-    });
-
+  ];
   return (
-    <section className="lecture-catalog" hidden={props.hidden}>
+    <section className="lecture-catalog" id="teacher-lectures" ref={attach} hidden={props.hidden}>
+      {!props.hidden && (host ? createPortal(navigation, host) : navigation)}
       <header className="catalog-heading">
-        <div>
-          <span className="catalog-eyebrow">Кабинет преподавателя</span>
-          <h2>Мои лекции</h2>
-        </div>
+        <h2>
+          Мои лекции <span>{rows.length}</span>
+        </h2>
         <button
           className="btn primary"
           disabled={props.busy}
-          onClick={(event) => openForm(event.currentTarget)}
+          aria-haspopup="dialog"
+          onClick={(e) => {
+            e.currentTarget.focus({ preventScroll: true });
+            props.onCreate();
+          }}
         >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 12h16M12 4v16" />
+          </svg>
           Создать лекцию
         </button>
       </header>
-      <div className="catalog-filters">
-        <label className="catalog-search">
-          <span>Поиск</span>
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Предмет, группа, аудитория"
-          />
-        </label>
-        <button
-          ref={filterToggle}
-          type="button"
-          className="btn catalog-filter-toggle"
-          aria-expanded={filtersOpen}
-          aria-controls="catalog-extra-filters"
-          onClick={() => setFiltersOpen((open) => !open)}
-        >
-          Фильтры
-          {!!activeFilters.length && <span>{activeFilters.length}</span>}
-        </button>
-        <div className="catalog-extra-filters" id="catalog-extra-filters">
-          <label>
-            Предмет
-            <select value={subject} onChange={(e) => setSubject(e.target.value)}>
-              <option value="">Все предметы</option>
-              {subject && !subjects.has(Number(subject)) && (
-                <option value={subject}>Недоступный предмет</option>
-              )}
-              {[...subjects]
-                .sort((a, b) => a[1].localeCompare(b[1], 'ru'))
-                .map(([id, name]) => (
-                  <option key={id} value={id}>
-                    {name}
-                  </option>
-                ))}
-            </select>
-          </label>
-          <label>
-            Дата
-            <input type="date" value={day} onChange={(e) => setDay(e.target.value)} />
-          </label>
-          <label>
-            Сортировка
-            <select value={order} onChange={(e) => setOrder(e.target.value)}>
-              {Object.entries(sortLabels).map(([value, name]) => (
-                <option key={value} value={value}>
-                  {name}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        {!!activeFilters.length && !filtersOpen && (
-          <div className="catalog-applied">
-            {activeFilters.map(({ key, label, clear }) => (
-              <button
-                key={key}
-                type="button"
-                aria-label={`Снять фильтр «${label}»`}
-                onClick={() => {
-                  clear();
-                  filterToggle.current?.focus({ preventScroll: true });
-                }}
-              >
-                <span>{label}</span>
-                <span aria-hidden="true">×</span>
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
       {props.error && (
         <p role="alert">
           {props.error}{' '}
@@ -185,106 +209,390 @@ export default function TeacherLectureList(props: Props) {
         </p>
       )}
       {props.deleteError && (
-        <p className="lecture-form-error" role="alert">
+        <p role="alert" className="lecture-form-error">
           {props.deleteError}
         </p>
       )}
-      {!rows.length && !props.error && (
-        <p className="catalog-empty" role="status">
-          {props.loading
-            ? 'Загрузка лекций…'
-            : props.lectures.length
-              ? 'По заданным условиям лекций нет'
-              : 'Лекций пока нет'}
-        </p>
-      )}
-      {!!rows.length && <p className="catalog-result-count">Показано лекций: {rows.length}</p>}
-      <div className="catalog-grid">
-        {rows.map((lecture) => (
-          <article key={lecture.id} data-lecture-id={lecture.id}>
-            <header>
-              <h3>{lecture.subject_name}</h3>
-              <time dateTime={lecture.date}>{formatSchedule(lecture.date, lecture.time_zone)}</time>
-              <span className={'catalog-status ' + lecture.status}>
-                {props.syncingId === lecture.id
-                  ? 'Обновляем статус…'
-                  : lectureStatus[lecture.status]}
-              </span>
-            </header>
-            <dl>
-              <dt>По расписанию</dt>
-              <dd>{lecture.duration_minutes ? lecture.duration_minutes + ' мин' : '—'}</dd>
-              {lecture.room && (
-                <>
-                  <dt>Аудитория</dt>
-                  <dd>{lecture.room}</dd>
-                </>
-              )}
-              {lecture.camera && (
-                <>
-                  <dt>Камера</dt>
-                  <dd>{lecture.camera}</dd>
-                </>
-              )}
-              <dt>Направления</dt>
-              <dd>{lecture.department_codes.join(', ') || '—'}</dd>
-              <dt>Группы</dt>
-              <dd>{lecture.group_ids.join(', ') || '—'}</dd>
-            </dl>
-            {lecture.has_attendance && (
-              <p className="lecture-delete-reason" id={`lecture-delete-reason-${lecture.id}`}>
-                Удаление недоступно: есть отметки посещаемости.
-              </p>
+      <div className="catalog-sheet">
+        <div className="catalog-tools">
+          <div className="catalog-tabs">
+            {tabs.map((name) => (
+              <button
+                key={name}
+                aria-pressed={tab === name}
+                onClick={() => {
+                  setTab(name);
+                  resetPage();
+                }}
+              >
+                {name}
+              </button>
+            ))}
+          </div>
+          <label className="catalog-search">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="10" cy="10" r="7" />
+              <path d="m15 15 6 6" />
+            </svg>
+            <input
+              type="search"
+              aria-label="Поиск лекций"
+              placeholder="Предмет, группа, аудитория"
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                resetPage();
+              }}
+            />
+          </label>
+          <select
+            className="catalog-subject"
+            aria-label="Предмет"
+            value={subject}
+            onChange={(e) => {
+              setSubject(e.target.value);
+              resetPage();
+            }}
+          >
+            <option value="">Все предметы</option>
+            {subject && !subjects.has(Number(subject)) && (
+              <option value={subject}>Недоступный предмет</option>
             )}
-            <footer>
-              <button
-                className="btn catalog-open"
-                disabled={props.busy && !props.canBrowseWhileBusy && props.activeId !== lecture.id}
-                onClick={() => props.onOpen(lecture)}
+            {[...subjects]
+              .sort((a, b) => a[1].localeCompare(b[1], 'ru'))
+              .map(([id, name]) => (
+                <option value={id} key={id}>
+                  {name}
+                </option>
+              ))}
+          </select>
+          <button
+            className="btn catalog-toggle"
+            ref={filterToggle}
+            aria-expanded={filtersOpen}
+            aria-controls="catalog-extra"
+            onClick={() => setFiltersOpen(!filtersOpen)}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 7H7M11 7H21M3 17H13M17 17H21M7 5H11V9H7ZM13 15H17V19H13Z" />
+            </svg>
+            Фильтры
+          </button>
+          <div id="catalog-extra" hidden={!filtersOpen}>
+            <label>
+              Дата
+              <input
+                type="date"
+                value={day}
+                onChange={(e) => {
+                  setDay(e.target.value);
+                  resetPage();
+                }}
+              />
+            </label>
+            <label>
+              Сортировка
+              <select
+                value={order}
+                onChange={(e) => {
+                  setOrder(e.target.value);
+                  resetPage();
+                }}
               >
-                Открыть
-              </button>
-              <button
-                className="btn"
-                disabled={
-                  props.busy || props.syncingId === lecture.id || lecture.status === 'running'
-                }
-                onClick={(event) => openForm(event.currentTarget, lecture)}
-              >
-                Редактировать
-              </button>
-              <button
-                className="btn primary"
-                disabled={props.busy || props.syncingId === lecture.id}
-                onClick={() =>
-                  props.onStart(
-                    lecture,
-                    lecture.status === 'running'
-                      ? { action: 'join', runId: null }
-                      : { action: 'create' }
+                {Object.entries(sortLabels).map(([id, label]) => (
+                  <option key={id} value={id}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button onClick={reset}>Сбросить</button>
+          </div>
+          {!filtersOpen && (
+            <div className="catalog-applied">
+              {applied.map(
+                ({ key, label, clear }) =>
+                  label && (
+                    <button
+                      key={key}
+                      className={'chip-' + key}
+                      aria-label={'Снять фильтр «' + label + '»'}
+                      onClick={() => {
+                        clear();
+                        resetPage();
+                        filterToggle.current?.focus({ preventScroll: true });
+                      }}
+                    >
+                      {label} ×
+                    </button>
                   )
-                }
+              )}
+            </div>
+          )}
+        </div>
+        <div className="catalog-line catalog-columns">
+          <button
+            onClick={() => {
+              setOrder('subject');
+              resetPage();
+            }}
+          >
+            Предмет
+          </button>
+          <button
+            onClick={() => {
+              setOrder(order === 'newest' ? 'oldest' : 'newest');
+              resetPage();
+            }}
+          >
+            Дата и время {order === 'newest' ? '↓' : order === 'oldest' ? '↑' : '↕'}
+          </button>
+          <span>Группы</span>
+          <span className="catalog-room">Аудитория</span>
+          <span>Статус</span>
+        </div>
+        {!rows.length && !props.error && (
+          <p className="catalog-empty" role="status">
+            {props.loading
+              ? 'Загрузка лекций…'
+              : props.lectures.length
+                ? 'По заданным условиям лекций нет'
+                : 'Лекций пока нет'}{' '}
+            {props.lectures.length > 0 && <button onClick={reset}>Сбросить фильтры</button>}
+          </p>
+        )}
+        {rows
+          .slice(offset, offset + pageSize)
+          .map(({ lecture, zone, date, today, fullDate, start }) => {
+            const active = expanded === lecture.id;
+            const toggle = () => setExpanded(active ? null : lecture.id);
+            const running = lecture.status === 'running',
+              done = lecture.status === 'completed',
+              syncing = props.syncingId === lecture.id;
+            const blocked = props.busy || syncing;
+            const canOpen =
+              !props.busy || props.canBrowseWhileBusy || props.activeId === lecture.id;
+            const reason = running
+              ? 'Нельзя изменить или удалить идущую лекцию.'
+              : lecture.has_attendance
+                ? 'Удаление недоступно: есть отметки посещаемости.'
+                : '';
+            const label =
+              date === today
+                ? 'Сегодня'
+                : Date.parse(date) - Date.parse(today) === 86400000
+                  ? 'Завтра'
+                  : new Date(start).toLocaleDateString('ru-RU', {
+                      day: 'numeric',
+                      month: 'short',
+                      year: date.slice(0, 4) !== today.slice(0, 4) ? 'numeric' : undefined,
+                      timeZone: zone,
+                    });
+            const startLecture = () =>
+              props.onStart(
+                lecture,
+                running ? { action: 'join', runId: null } : { action: 'create' }
+              );
+            const open = () => props.onOpen(lecture);
+            const showMenu = menu?.id === lecture.id;
+            return (
+              <article
+                key={lecture.id}
+                data-lecture-id={lecture.id}
+                className={'catalog-row ' + lecture.status}
               >
-                {lecture.status === 'running' ? 'Подключиться' : 'Запустить'}
-              </button>
+                <div
+                  className="catalog-line"
+                  onClick={(event) => {
+                    if (
+                      !(event.target as Element).closest('button, .catalog-options') &&
+                      !window.getSelection()?.toString()
+                    )
+                      toggle();
+                  }}
+                >
+                  <button
+                    className="catalog-title"
+                    aria-expanded={active}
+                    aria-controls={'details-' + lecture.id}
+                    onClick={toggle}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M9 6l6 6-6 6" />
+                    </svg>
+                    {lecture.subject_name}
+                  </button>
+                  <time dateTime={lecture.date} title={fullDate + ' · ' + zone}>
+                    {label}, {formatTime(lecture.date, zone)}
+                    <small>
+                      {lecture.duration_minutes ? lecture.duration_minutes + ' мин' : '—'}
+                      {lecture.room && (
+                        <span className="catalog-mobile-room"> · Ауд. {lecture.room}</span>
+                      )}
+                    </small>
+                  </time>
+                  <div className="catalog-groups">
+                    {lecture.group_ids.slice(0, 2).join(', ') || '—'}
+                    {lecture.group_ids.length > 2 && (
+                      <button
+                        onClick={toggle}
+                        aria-expanded={active}
+                        aria-label={'Ещё групп · ' + (lecture.group_ids.length - 2)}
+                      >
+                        +{lecture.group_ids.length - 2}
+                      </button>
+                    )}
+                  </div>
+                  <span className="catalog-room">{lecture.room || '—'}</span>
+                  <span className={'catalog-status ' + lecture.status}>
+                    {syncing ? 'Обновляем статус…' : lectureStatus[lecture.status]}
+                  </span>
+                  {done ? (
+                    <button
+                      className="catalog-action"
+                      aria-haspopup="dialog"
+                      onClick={(e) => {
+                        e.currentTarget.focus({ preventScroll: true });
+                        props.onAnalytics(lecture);
+                      }}
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M5 3h14v18H5zM9 3v18M12 8h4M12 12h4" />
+                      </svg>
+                      Журнал
+                    </button>
+                  ) : props.busy && props.activeId === lecture.id ? (
+                    <button className="btn primary catalog-action" onClick={open}>
+                      Вернуться
+                    </button>
+                  ) : (
+                    <button
+                      className={'btn catalog-action ' + (running ? 'primary' : 'catalog-start')}
+                      disabled={blocked}
+                      onClick={startLecture}
+                    >
+                      {running ? 'Подключиться' : 'Запустить'}
+                    </button>
+                  )}
+                  <div
+                    className="catalog-options"
+                    onKeyDown={(e) => {
+                      if (showMenu && e.key === 'Escape') {
+                        setMenu(null);
+                        menuButton.current?.focus();
+                      }
+                    }}
+                    onBlur={(e) => {
+                      if (showMenu && e.relatedTarget && !e.currentTarget.contains(e.relatedTarget))
+                        setMenu(null);
+                    }}
+                  >
+                    <button
+                      className="catalog-more"
+                      aria-label="Другие действия"
+                      aria-expanded={showMenu}
+                      onClick={(e) => {
+                        e.currentTarget.focus({ preventScroll: true });
+                        menuButton.current = e.currentTarget;
+                        const bounds = e.currentTarget.getBoundingClientRect();
+                        setMenu(
+                          showMenu
+                            ? null
+                            : {
+                                id: lecture.id,
+                                above: window.innerHeight - bounds.bottom < 240 && bounds.top > 270,
+                              }
+                        );
+                      }}
+                    >
+                      ···
+                    </button>
+                    <div
+                      className={'catalog-menu' + (menu?.above ? ' above' : '')}
+                      hidden={!showMenu}
+                      onClickCapture={(e) => {
+                        if ((e.target as HTMLElement).closest('button:enabled')) {
+                          menuButton.current?.focus({ preventScroll: true });
+                          setMenu(null);
+                        }
+                      }}
+                    >
+                      <button className="catalog-open" disabled={!canOpen} onClick={open}>
+                        Открыть
+                      </button>
+                      {done ? (
+                        <button disabled={blocked} onClick={startLecture}>
+                          Запустить повторно
+                        </button>
+                      ) : (
+                        <button aria-haspopup="dialog" onClick={() => props.onAnalytics(lecture)}>
+                          Журнал
+                        </button>
+                      )}
+                      <button disabled={blocked || running} onClick={() => props.onEdit(lecture)}>
+                        Редактировать
+                      </button>
+                      <button
+                        className="lecture-delete"
+                        disabled={blocked || !!reason}
+                        aria-describedby={reason ? 'reason-' + lecture.id : undefined}
+                        onClick={() => props.onDelete(lecture)}
+                      >
+                        {props.deletingId === lecture.id ? 'Удаление…' : 'Удалить'}
+                      </button>
+                      {reason && <small id={'reason-' + lecture.id}>{reason}</small>}
+                    </div>
+                  </div>
+                </div>
+                <div className="catalog-details" id={'details-' + lecture.id} hidden={!active}>
+                  <span>
+                    {fullDate} · {formatTime(lecture.date, zone)} · {zone}
+                  </span>
+                  <span>Направления · {lecture.department_codes.join(', ') || '—'}</span>
+                  <span>Группы · {lecture.group_ids.join(', ') || '—'}</span>
+                  <span>Камера · {lecture.camera || '—'}</span>
+                  <span>Аудитория · {lecture.room || '—'}</span>
+                  <button disabled={!canOpen} onClick={open}>
+                    Открыть →
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        {!!rows.length && (
+          <nav aria-label="Страницы списка лекций" className="catalog-pages">
+            <span aria-live="polite">
+              {offset + 1}–{Math.min(offset + pageSize, rows.length)} из {rows.length}
+            </span>
+            <button
+              aria-label="Предыдущая страница"
+              disabled={current === 1}
+              onClick={() => turn(current - 1)}
+            >
+              ‹
+            </button>
+            {Array.from({ length: Math.min(7, pages) }, (_, i) => firstPage + i).map((n) => (
               <button
-                className="btn lecture-delete"
-                disabled={
-                  props.busy ||
-                  props.syncingId === lecture.id ||
-                  lecture.status === 'running' ||
-                  lecture.has_attendance
-                }
-                aria-describedby={
-                  lecture.has_attendance ? `lecture-delete-reason-${lecture.id}` : undefined
-                }
-                onClick={() => props.onDelete(lecture)}
+                key={n}
+                className="catalog-number"
+                aria-current={current === n ? 'page' : undefined}
+                onClick={() => turn(n)}
               >
-                {props.deletingId === lecture.id ? 'Удаление…' : 'Удалить'}
+                {n}
               </button>
-            </footer>
-          </article>
-        ))}
+            ))}
+            <small>
+              {current} / {pages}
+            </small>
+            <button
+              aria-label="Следующая страница"
+              disabled={current === pages}
+              onClick={() => turn(current + 1)}
+            >
+              ›
+            </button>
+          </nav>
+        )}
       </div>
     </section>
   );

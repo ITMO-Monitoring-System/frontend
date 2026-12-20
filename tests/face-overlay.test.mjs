@@ -1837,6 +1837,44 @@ async function lectureActions(t, WebSocket) {
   return { api, lectures, states, events, response, saved, view, settle, button, back, card }
 }
 
+test('teacher catalog prioritizes running lectures, paginates and resets the page on search', t => {
+  const lectures = Array.from({ length: 10 }, (_, id) => ({
+    id, subject_id: 1, subject_name: 'Физика', status: id === 0 ? 'running' : 'completed',
+    date: new Date(Date.UTC(2025, 0, id + 1)).toISOString(), group_ids: ['M310' + id],
+    department_codes: ['01.03.02'], duration_minutes: 90,
+  }))
+  const list = renderComponent('../src/components/TeacherLectureList.tsx',
+    { '../types': { lectureStatus: {} } }, { lectures })
+  t.after(() => list.unmount())
+  const first = () => list.find(node => node.type === 'article')['data-lecture-id']
+  assert.equal(first(), 0)
+  list.find(node => node.props['aria-label'] === 'Следующая страница').onClick()
+  list.flush()
+  assert.equal(first(), 3)
+  list.find(node => node.props.type === 'search').onChange({ target: { value: 'm3108' } })
+  list.flush()
+  assert.equal(first(), 8)
+  assert.equal(list.find(node => node.props['aria-label'] === 'Предыдущая страница').disabled, true)
+})
+
+test('teacher catalog opens period analytics or the selected journal without starting a lecture', t => {
+  const lecture = {
+    id: 8, subject_id: 1, subject_name: 'Физика', date: '2025-01-01T10:00:00Z',
+    status: 'completed', group_ids: [], department_codes: [], has_attendance: true,
+  }
+  const opened = []
+  const list = renderComponent('../src/components/TeacherLectureList.tsx',
+    { '../types': { lectureStatus: {} } },
+    { lectures: [lecture], onAnalytics: item => opened.push(item) })
+  t.after(() => list.unmount())
+  for (const text of ['Аналитика', 'Журнал']) {
+    list.find(node => node.type === 'button' && [].concat(node.props.children).includes(text))
+      .onClick({ currentTarget: { focus() {} } })
+  }
+  assert.deepEqual(opened, [undefined, lecture])
+  assert.equal(list.find(node => node.props.className === 'lecture-delete').disabled, true)
+})
+
 for (const state of ['none', 'completed']) {
   test(`catalog join never creates a run when the fresh state is ${state}`, async t => {
     const { states, card, settle, events, view, button } = await lectureActions(t)
