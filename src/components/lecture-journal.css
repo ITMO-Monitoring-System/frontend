@@ -182,6 +182,11 @@
   box-shadow: 0 1px 3px #1e293b22;
 }
 
+.journal-wide .journal-group > button {
+  min-height: 32px;
+  padding-block: 4px;
+}
+
 .journal-search button:enabled:hover {
   text-decoration: underline;
 }
@@ -200,6 +205,11 @@
 .journal-group > button strong {
   color: #17243b;
   font-size: 13px;
+}
+
+.journal-extra span {
+  display: block;
+  margin-top: 4px;
 }
 
 .journal-group > button span:last-child {
@@ -420,5 +430,119 @@
 
   .journal-group > button::before {
     transition: transform 140ms;
+  }
+}
+
+/* Only the analytics dialog uses the wide roster. */
+.journal-wide .journal-columns,
+.journal-line {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) 145px 134px minmax(130px, 20%);
+  grid-template-areas: 'mark name last duration share';
+  align-items: center;
+  column-gap: 12px;
+  padding: 6px var(--journal-padding);
+}
+
+.journal-line {
+  list-style: none;
+  cursor: pointer;
+}
+
+.journal-line::-webkit-details-marker {
+  display: none;
+}
+
+.journal-line .journal-name {
+  font-size: 13px;
+}
+
+.journal-line small {
+  display: block;
+  font-size: 12px;
+  color: var(--journal-muted);
+  font-weight: 400;
+}
+
+.journal-line .journal-share {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+  align-items: center;
+  font-weight: 600;
+}
+
+.journal-line .report-bar {
+  flex: 1;
+  max-width: 100px;
+  height: 6px;
+  margin-right: auto;
+}
+
+.journal-entry + .journal-entry {
+  border-top: 1px solid #ecf0f5;
+}
+
+.journal-entry:hover,
+.journal-entry details[open] {
+  background: #f8faff;
+}
+
+.journal-extra {
+  padding: 4px var(--journal-padding) 12px;
+  font-size: 12px;
+  color: #475569;
+}
+
+.journal-field {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+
+@container journal (width >= 640px) {
+  .journal-wide .journal-controls {
+    grid-template-columns: minmax(0, 1fr) minmax(260px, 34%);
+  }
+
+  .journal-wide .journal-search {
+    justify-content: end;
+  }
+
+  .journal-wide .journal-search input {
+    max-width: 265px;
+  }
+}
+
+@container journal (width < 760px) {
+  .journal-wide .journal-columns {
+    display: none;
+  }
+
+  .journal-line {
+    grid-template-columns: 16px minmax(0, 1fr);
+    grid-template-areas: 'mark name' '. last' '. duration' '. share';
+    gap: 5px 8px;
+    padding-block: 10px;
+  }
+
+  .journal-line :is(.journal-last, .journal-duration, .journal-share) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    gap: 8px;
+  }
+
+  .journal-field {
+    position: static;
+    clip-path: none;
+    width: auto;
+    height: auto;
+    text-align: left;
+    color: var(--journal-muted);
+    font-weight: 400;
   }
 }

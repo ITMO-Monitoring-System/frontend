@@ -26,6 +26,29 @@ test('a stale draft transfers only changed fields onto the current lecture', () 
   assert.deepEqual(applyLectureDraft(draft, current), { ...current, duration: '75' })
 })
 
+const scheduled = { ...original, date: '2027-01-21T10:30' }
+
+for (const [scenario, draftDate, currentDate, expected] of [
+  ['time edit keeps the rescheduled day', '2027-01-21T11:30', '2027-01-22T10:30', '2027-01-22T11:30'],
+  ['day edit keeps the new start time', '2027-01-22T10:30', '2027-01-21T11:30', '2027-01-22T11:30'],
+  ['explicit time edit wins a time conflict', '2027-01-21T11:30', '2027-01-22T12:30', '2027-01-22T11:30'],
+  ['both edits transfer together', '2027-01-23T09:00', '2027-01-22T11:30', '2027-01-23T09:00'],
+  ['cleared start time stays blank', '2027-01-21T', '2027-01-22T10:30', '2027-01-22T'],
+  ['cleared day stays blank', 'T10:30', '2027-01-21T11:30', 'T11:30'],
+  ['empty schedule stays blank', '', '2027-01-22T11:30', ''],
+]) {
+  test(`stale lecture draft: ${scenario}`, () => {
+    const draft = readLectureDraft(JSON.stringify({
+      base: scheduled,
+      values: { ...scheduled, date: draftDate },
+    }))
+    const current = { ...scheduled, date: currentDate, room: '205' }
+
+    assert.equal(lectureDraftNeedsReview(draft, current), true)
+    assert.deepEqual(applyLectureDraft(draft, current), { ...current, date: expected })
+  })
+}
+
 test('a draft group change carries the selected departments and groups together', () => {
   const selection = { departmentIds: [2], groupOverrides: {} }
   const draft = { base: original, values: { ...original, ...selection } }

@@ -15,7 +15,7 @@ type LectureDraft = {
   values: LectureFormValues
 }
 
-const lectureFields = ['date', 'duration', 'subject', 'room', 'camera'] as const
+const lectureFields = ['duration', 'subject', 'room', 'camera'] as const
 
 export function lectureDraftKey(teacherIsu: string, lectureId?: number) {
   return `lecture-draft:v1:${encodeURIComponent(teacherIsu)}:${lectureId ?? 'new'}`
@@ -44,7 +44,8 @@ function isLectureFormValues(value: unknown): value is LectureFormValues {
   if (!value || typeof value !== 'object') return false
   const fields = value as Record<string, unknown>
   const { departmentIds, groupOverrides } = fields
-  return lectureFields.every(field => typeof fields[field] === 'string') &&
+  return typeof fields.date === 'string' &&
+    lectureFields.every(field => typeof fields[field] === 'string') &&
     Array.isArray(departmentIds) &&
     departmentIds.every(id => Number.isSafeInteger(id) && id > 0) &&
     !!groupOverrides && typeof groupOverrides === 'object' && !Array.isArray(groupOverrides) &&
@@ -69,11 +70,21 @@ export function lectureDraftNeedsReview(draft: LectureDraft, current: LectureFor
   return JSON.stringify(draft.base) !== JSON.stringify(current)
 }
 
+// Drafts store one local timestamp, but the day and start time are edited independently.
+function mergeSchedule(base: string, draft: string, current: string) {
+  const [baseDay, baseTime = ''] = base.split('T')
+  const [draftDay, draftTime = ''] = draft.split('T')
+  const [currentDay, currentTime = ''] = current.split('T')
+  const day = draftDay === baseDay ? currentDay : draftDay
+  const time = draftTime === baseTime ? currentTime : draftTime
+  return day || time ? day + 'T' + time : ''
+}
+
 export function applyLectureDraft(draft: LectureDraft, current: LectureFormValues): LectureFormValues {
   const { base, values } = draft
   if (!base) return values
 
-  const updated = { ...current }
+  const updated = { ...current, date: mergeSchedule(base.date, values.date, current.date) }
   for (const field of lectureFields) {
     if (values[field] !== base[field]) updated[field] = values[field]
   }

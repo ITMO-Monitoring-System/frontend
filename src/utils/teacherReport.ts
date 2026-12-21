@@ -214,6 +214,20 @@ export type Filters = {
 };
 export const clearFilters: Filters = { group: '', isu: '', query: '', status: '', assessment: '' };
 
+export function journalFilters(
+  { group, isu, query }: Filters,
+  source: 'matrix' | 'table',
+  item?: AttendanceRow
+) {
+  // Only a matrix column opens the whole group. A lecture row keeps the current selection.
+  if (!item) return source === 'matrix' ? { group, isu: '', query: '' } : { group, isu, query };
+  return {
+    group: group || (source === 'table' ? item.group_code : ''),
+    isu: item.isu,
+    query: '',
+  };
+}
+
 export function scopeOptions(report: TeacherReport, lectureId: number, { group, isu }: Filters) {
   const selected = report.lectures.find((l) => l.lecture_id === lectureId);
   const groups = [
@@ -341,4 +355,45 @@ export function reportBuckets(
           : collator.compare(a.label, b.label);
       return order || collator.compare(a.key, b.key);
     });
+}
+
+// Keep all columns, even lectures with an empty roster. Only page the finished row index.
+export function attendanceMatrix(report: TeacherReport) {
+  const columns = [...report.lectures].sort(
+    (a, b) => Date.parse(a.date) - Date.parse(b.date) || a.lecture_id - b.lecture_id
+  );
+  const students = reportBuckets(report, 'students').map(({ key, rows }) => {
+    const cells = new Map<number, AttendanceRow>();
+    for (const row of rows) {
+      if (!cells.has(row.lecture_id)) cells.set(row.lecture_id, row);
+    }
+    return { isu: key, name: studentName(rows[0]), cells };
+  });
+  return { columns, students };
+}
+
+export function attendanceWeeks(report: TeacherReport, rules: ReportRules) {
+  const buckets = reportBuckets(report, 'weeks');
+  if (!buckets.length) return [];
+  const byWeek = new Map(buckets.map((b) => [b.key, b]));
+  const ids = new Map<string, number[]>();
+  for (const lecture of report.lectures) {
+    const key = weekStart(lecture.date, lecture.time_zone);
+    if (!ids.has(key)) ids.set(key, []);
+    ids.get(key)!.push(lecture.lecture_id);
+  }
+  const day = 86400000;
+  const weeks = [];
+  // Advance calendar dates in UTC after converting each lecture to its site's Monday.
+  for (
+    let t = Date.parse(buckets[0].key);
+    t <= Date.parse(buckets[buckets.length - 1].key);
+    t += 7 * day
+  ) {
+    const start = new Date(t).toISOString().slice(0, 10);
+    const end = new Date(t + 6 * day).toISOString().slice(0, 10);
+    const summary = summarizeAttendance(byWeek.get(start)?.rows ?? [], rules);
+    weeks.push({ start, end, ids: ids.get(start) ?? [], ...summary });
+  }
+  return weeks;
 }

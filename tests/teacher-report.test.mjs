@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import {
+  attendanceMatrix,
+  attendanceWeeks,
   clearFilters,
   defaultConfig,
   filterReport,
   initialPeriod,
+  journalFilters,
   periodBounds,
   reportBuckets,
   reportCoverage,
@@ -234,6 +237,46 @@ test('empty groups, duplicate names, preserved selections and compatible parent 
   assert.equal(filtered.lectures.length, 0);
 });
 
+test('opening a lecture keeps student and search filters in the journal and both exports', () => {
+  for (const selection of [
+    { query: first.isu },
+    { isu: first.isu },
+    { group: first.group_code, isu: first.isu, query: first.last_name },
+  ]) {
+    const current = { ...clearFilters, ...selection };
+    const filters = { ...clearFilters, ...journalFilters(current, 'table') };
+    assert.deepEqual(filters, current);
+    const scoped = filterReport(report, lecture.lecture_id, filters, rules);
+    const [params, details] = analyticsSheets({
+      subject: 'Физика',
+      zone,
+      preliminary: false,
+      filters,
+      report: scoped,
+      journal,
+      incomplete: false,
+    });
+    assert.equal(details.rows.length, 2);
+    assert.equal(cell(details, 'ИСУ'), first.isu);
+    const csv = encodeCsv([...params.rows, [], ...details.rows]);
+    assert.ok(csv.includes(first.isu));
+    assert.ok(!csv.includes(report.items[1].isu));
+  }
+});
+
+test('matrix columns open the group, cells open one student, details also select the row group', () => {
+  const selected = { ...clearFilters, group: first.group_code, isu: first.isu, query: first.isu };
+  const group = { group: first.group_code, isu: '', query: '' };
+  assert.deepEqual(journalFilters(selected, 'matrix'), group);
+  assert.deepEqual(journalFilters(selected, 'matrix', first), { ...group, isu: first.isu });
+  assert.deepEqual(journalFilters(clearFilters, 'matrix', first), {
+    group: '',
+    isu: first.isu,
+    query: '',
+  });
+  assert.deepEqual(journalFilters(clearFilters, 'table', first), { ...group, isu: first.isu });
+});
+
 test('filtered exports contain all pages, precise timestamps and ISU, unknown duration remains blank', () => {
   const items = [
     ...report.items,
@@ -317,4 +360,52 @@ test('Kaliningrad dates and fractional microseconds survive export in another de
   assert.equal(cell(details, 'Последняя отметка (RFC 3339)'), row.last_seen_at);
   assert.equal(cell(details, 'Присутствие (сек)'), 0.4);
   assert.equal(cell(details, 'Присутствие'), '< 1 мин');
+});
+
+test('matrix keeps same-day lectures distinct, merges group duplicates and distinguishes missing members from unmarked students', () => {
+  const a = { ...lecture, lecture_id: 1 };
+  const b = { ...lecture, lecture_id: 2 };
+  const row = { ...first, lecture_id: 1, detection_count: 0, present_us: 0 };
+  const { columns, students } = attendanceMatrix({
+    ...report,
+    lectures: [b, a],
+    items: [row, { ...row, group_code: 'another' }],
+  });
+  assert.deepEqual(
+    columns.map((l) => l.lecture_id),
+    [1, 2]
+  );
+  assert.equal(students.length, 1);
+  assert.equal(students[0].cells.size, 1);
+  assert.equal(students[0].cells.get(1).detection_count, 0);
+  assert.equal(students[0].cells.has(2), false);
+});
+
+test('weekly chart preserves zero attendance and breaks for empty and incomplete weeks', () => {
+  const lectures = ['2026-12-01', '2026-12-15', '2026-12-22'].map((day, i) => ({
+    ...lecture,
+    lecture_id: i,
+    date: day + 'T11:00:00Z',
+    assessment: i === 1 ? 'incomplete' : 'final',
+  }));
+  const items = lectures.map(({ lecture_id }) => ({
+    ...first,
+    lecture_id,
+    detection_count: 0,
+    present_us: 0,
+  }));
+  const weeks = attendanceWeeks(
+    { ...report, lectures, items },
+    reportRules(lectures, defaultConfig)
+  );
+  assert.deepEqual(
+    weeks.map((w) => w.attendance),
+    [0, null, null, 0]
+  );
+  assert.deepEqual(
+    weeks.map((w) => w.ids),
+    [[0], [], [1], [2]]
+  );
+  assert.equal(weeks[0].start, '2026-11-30');
+  assert.equal(weeks[0].end, '2026-12-06');
 });

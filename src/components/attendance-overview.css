@@ -1,0 +1,325 @@
+.overview-charts {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(320px, 1fr);
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.overview-title {
+  justify-content: space-between;
+  color: #64748b;
+  font-size: 12px;
+}
+
+.overview-title h3 {
+  color: #17243b;
+}
+
+.overview-groups {
+  display: grid;
+  margin-top: 10px;
+  gap: 4px;
+}
+
+.overview-groups button {
+  display: grid;
+  grid-template-columns: minmax(62px, 30%) 1fr 54px;
+  gap: 10px;
+  text-align: left;
+  align-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  cursor: pointer;
+  padding: 7px 2px;
+}
+
+.overview-groups button:hover,
+.attendance-matrix tr:hover td {
+  background: #f8faff;
+}
+
+.overview-groups strong {
+  text-align: right;
+}
+
+.week-plot {
+  position: relative;
+  height: 124px;
+  margin: 34px 0 34px 44px;
+}
+
+.week-grid {
+  position: absolute;
+  width: calc(100% + 44px);
+  left: -44px;
+  color: #64748b;
+  font-size: 11px;
+  line-height: 0;
+}
+
+.week-grid::after {
+  content: '';
+  position: absolute;
+  left: 44px;
+  right: 0;
+  border-top: 1px solid #e2e8f0;
+}
+
+.week-scroll {
+  overflow: auto hidden;
+  position: absolute;
+  inset: -30px 0 -35px;
+  scrollbar-width: thin;
+}
+
+.week-series {
+  display: flex;
+  height: 100%;
+  padding: 30px 0 35px;
+  position: relative;
+}
+
+.week-series svg {
+  color: var(--accent);
+  position: absolute;
+  width: 100%;
+  height: calc(100% - 65px);
+  overflow: visible;
+  pointer-events: none;
+}
+
+.week-point {
+  position: relative;
+  flex: 1;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+}
+
+.week-point:is(:hover, :focus-visible):enabled {
+  background: #4f46e509;
+  outline-offset: -2px;
+}
+
+.week-point span,
+.week-point small {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  color: var(--accent-2);
+  font-size: 12px;
+  font-weight: 600;
+  padding-bottom: 10px;
+  white-space: nowrap;
+}
+
+.week-point span::after {
+  content: '';
+  position: absolute;
+  bottom: -5px;
+  left: calc(50% - 5px);
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: white;
+  border: 2px solid var(--accent);
+  box-sizing: border-box;
+}
+
+.week-point i {
+  display: block;
+  color: #64748b;
+  font-style: normal;
+  font-size: 11px;
+  position: absolute;
+  bottom: 5px;
+  left: 0;
+  right: 0;
+}
+
+.week-point small {
+  top: calc(100% + 8px);
+  font-weight: 400;
+  font-size: 11px;
+  color: #64748b;
+  padding: 0;
+}
+
+.report-explainer,
+.matrix-legend {
+  font-size: 12px;
+  color: #586981;
+  line-height: 1.5;
+}
+
+.report-explainer summary {
+  color: var(--accent-2);
+  cursor: pointer;
+}
+
+.attendance-matrix,
+.visit-detail {
+  margin-top: 12px;
+  background: white;
+  border-radius: 14px;
+  border: 1px solid #e2e8f0;
+  overflow: clip;
+}
+
+.attendance-matrix .overview-title {
+  padding: 12px 16px 6px;
+}
+
+.matrix-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  padding: 0 16px 10px;
+}
+
+.matrix-scroll {
+  overflow: auto;
+  max-height: 56dvh;
+  scroll-padding: 92px 0 0 220px;
+}
+
+.matrix-scroll table {
+  width: 100%;
+  border-spacing: 0;
+  text-align: center;
+  font-size: 13px;
+}
+
+.matrix-scroll :is(td, th) {
+  min-width: 130px;
+  padding: 7px 10px;
+  border-top: 1px solid #e9edf4;
+}
+
+.matrix-scroll th {
+  position: sticky;
+  background: white;
+  font-weight: 600;
+  z-index: 1;
+}
+
+.matrix-scroll thead th {
+  top: 0;
+  font-size: 12px;
+  background: #f8fafc;
+}
+
+.matrix-scroll th:first-child {
+  left: 0;
+  text-align: left;
+  padding-left: 16px;
+  min-width: 220px;
+  width: 25%;
+  border-right: 1px solid #e9edf4;
+}
+
+.matrix-scroll thead th:first-child {
+  z-index: 2;
+}
+
+.matrix-scroll small {
+  display: block;
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 400;
+  margin-top: 3px;
+}
+
+.matrix-quality,
+.matrix-scroll .matrix-quality {
+  color: #92400e;
+}
+
+.matrix-scroll .report-status {
+  min-width: 80px;
+  min-height: 30px;
+  border: 0;
+  font-family: inherit;
+  cursor: pointer;
+  border-radius: 7px;
+}
+
+.matrix-scroll .report-status:hover {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.attendance-matrix .report-pagination {
+  margin: 12px;
+}
+
+.visit-detail {
+  margin: auto;
+  padding: 22px;
+  width: min(430px, 94vw);
+  color: #17243b;
+  overflow: auto;
+  font-size: 14px;
+}
+
+.visit-detail::backdrop {
+  background: #0f172a50;
+}
+
+.visit-detail p {
+  color: #586981;
+  font-size: 13px;
+}
+
+.visit-detail dl {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin: 20px 0;
+}
+
+.visit-detail dd {
+  text-align: right;
+  margin: 0;
+  font-weight: 600;
+}
+
+.visit-detail .report-actions {
+  justify-content: end;
+}
+
+.visit-detail button:last-child {
+  color: white;
+  background: var(--accent);
+}
+
+@media (width <= 860px) {
+  .overview-charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (width <= 700px) {
+  .matrix-scroll th:first-child {
+    min-width: 125px;
+    max-width: 34vw;
+    padding-left: 9px;
+  }
+
+  .matrix-scroll {
+    scroll-padding-left: 125px;
+  }
+
+  .week-plot {
+    margin-left: 34px;
+  }
+
+  .report-weekly {
+    padding: 12px;
+  }
+}

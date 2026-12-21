@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { useLectureJournal } from '../hooks/useLectureJournal';
 import { getTeacherReport, getTeacherSubjects, listLecturesByTeacher } from '../services/api';
 import type { Assessment, Lecture } from '../types';
@@ -18,6 +27,7 @@ import {
   defaultConfig,
   filterReport,
   initialPeriod,
+  journalFilters,
   periodBounds,
   reportParams,
   validReport,
@@ -28,8 +38,9 @@ import {
   type TeacherReport,
 } from '../utils/teacherReport';
 import LectureJournalTable from './LectureJournalTable';
-import TeacherPeriod, { PeriodSettings, type PeriodView } from './TeacherPeriod';
+import TeacherPeriod, { PeriodSelector, PeriodSettings, type PeriodView } from './TeacherPeriod';
 import './lecture-analytics.css';
+import './attendance-overview.css';
 
 export type AnalyticsContext = {
   lecture: Lecture;
@@ -43,6 +54,7 @@ export type AnalyticsContext = {
 };
 
 type Selection = PeriodView & {
+  panel?: 'filters' | 'settings' | 'dates';
   mode: 'journal' | 'period';
   subject: number;
   journalId: number;
@@ -166,9 +178,22 @@ function journalReport(j: LectureJournal, incomplete: boolean): TeacherReport {
 }
 
 function ExportButtons({ data }: { data: ExportSelection }) {
+  const menu = useRef<HTMLDetailsElement>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const count = data.report.items.length;
+  useEffect(() => {
+    function close(event: PointerEvent) {
+      if (
+        menu.current?.open &&
+        event.target instanceof Node &&
+        !menu.current.contains(event.target)
+      )
+        menu.current.open = false;
+    }
+    document.addEventListener('pointerdown', close);
+    return () => document.removeEventListener('pointerdown', close);
+  }, []);
   async function save(format: 'csv' | 'xlsx') {
     if (busy) return;
     setBusy(true);
@@ -183,6 +208,10 @@ function ExportButtons({ data }: { data: ExportSelection }) {
       const filename = `attendance_${range}${custom ? '_what_if' : ''}${data.preliminary ? '_preliminary' : ''}.${format}`;
       if (format === 'csv') downloadCsv([...sheets[0].rows, [], ...sheets[1].rows], filename);
       else await downloadWorkbook(sheets, filename);
+      if (menu.current?.open) {
+        menu.current.open = false;
+        menu.current.querySelector('summary')?.focus();
+      }
     } catch {
       setFailed(true);
     } finally {
@@ -190,20 +219,40 @@ function ExportButtons({ data }: { data: ExportSelection }) {
     }
   }
   return (
-    <section className="report-export" aria-label="Экспорт отчёта">
-      <span>Все строки выборки · {count}</span>
-      <button className="report-btn" disabled={!count || busy} onClick={() => void save('csv')}>
-        CSV
-      </button>
-      <button className="report-btn" disabled={!count || busy} onClick={() => void save('xlsx')}>
-        XLSX
-      </button>
-      {failed && (
-        <span role="alert" className="report-error">
-          Не удалось создать файл. Повторите экспорт.
-        </span>
-      )}
-    </section>
+    <details
+      ref={menu}
+      className="report-export"
+      onBlur={(e) => {
+        if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget))
+          e.currentTarget.open = false;
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.currentTarget.open = false;
+          e.currentTarget.querySelector('summary')?.focus();
+        }
+      }}
+    >
+      <summary className="report-btn">
+        <Icon name="download" />
+        Экспорт
+      </summary>
+      <div>
+        <span>Все строки выборки · {count}</span>
+        <button className="report-btn" disabled={!count || busy} onClick={() => void save('csv')}>
+          CSV
+        </button>
+        <button className="report-btn" disabled={!count || busy} onClick={() => void save('xlsx')}>
+          XLSX
+        </button>
+        {failed && (
+          <span role="alert" className="report-error">
+            Не удалось создать файл. Повторите экспорт.
+          </span>
+        )}
+      </div>
+    </details>
   );
 }
 
@@ -221,18 +270,53 @@ const stateLabels = {
   interrupted: 'Прервана',
 };
 
+const icons = {
+  refresh: 'M21 10A9 9 0 1 0 20 17M21 4V10H15',
+  filters: 'M3 7H7M11 7H21M3 17H13M17 17H21M7 5H11V9H7ZM13 15H17V19H13Z',
+  download: 'M12 3V15M7 10L12 15L17 10M4 16V21H20V16',
+  calendar: 'M4 5H20V21H4ZM8 3V7M16 3V7M4 10H20',
+};
+function Icon({ name }: { name: keyof typeof icons }) {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d={icons[name]} />
+    </svg>
+  );
+}
+
 type ReportPosition = {
   top: number;
   row?: string;
-  settings?: boolean;
+  focus?: string;
+  scroll?: { key: string; left: number; top: number }[];
+  explainer?: boolean;
+  contextOpen?: boolean;
   reasons?: boolean;
 };
 
-function TeacherAnalytics({ context }: { context?: AnalyticsContext }) {
+function TeacherAnalytics({
+  context,
+  onClose,
+  previewControls,
+}: {
+  context?: AnalyticsContext;
+  onClose?: () => void;
+  previewControls?: ReactNode;
+}) {
   const [selection, setSelection] = useState(() => initialSelection(context));
   const [resetRevision, setResetRevision] = useState(0);
   const [history, setHistory] = useState<(ReportPosition & { selection: Selection })[]>([]);
-  const pendingScroll = useRef<ReportPosition & { details?: boolean }>();
+  const pendingScroll = useRef<ReportPosition>();
   const root = useRef<HTMLDivElement>(null);
   const { mode, journalId, subject, from, to, config, periodZone } = selection;
   const inJournal = mode === 'journal';
@@ -373,18 +457,34 @@ function TeacherAnalytics({ context }: { context?: AnalyticsContext }) {
 
   const resolved = { ...selection, group, isu, lectureId };
   const change = (patch: Partial<Selection>) => setSelection({ ...resolved, page: 1, ...patch });
-  function navigate(patch: Partial<Selection>) {
-    const pane = root.current?.closest('.teacher-analytics-body');
+  function navigate(patch: Partial<Selection>, source?: string) {
+    const pane = root.current?.querySelector('.teacher-analytics-body');
     const row =
       document.activeElement?.closest<HTMLElement>('[data-report-row]')?.dataset.reportRow;
-    const settings = !!root.current?.querySelector('.report-settings[open]');
-    const reasons = !!root.current?.querySelector('.report-coverage details[open]');
+    const focus =
+      source ?? document.activeElement?.closest<HTMLElement>('[data-focus]')?.dataset.focus;
+    const scroll = Array.from(
+      root.current?.querySelectorAll<HTMLElement>('[data-scroll]') ?? [],
+      (el) => ({ key: el.dataset.scroll!, top: el.scrollTop, left: el.scrollLeft })
+    );
+    const explainer = !!root.current?.querySelector('.report-explainer[open]');
+    const contextOpen = !!root.current?.querySelector('.report-zone[open]');
+    const reasons = !!root.current?.querySelector('.report-reasons[open]');
     setHistory([
       ...history,
-      { selection: resolved, top: pane?.scrollTop ?? 0, row, settings, reasons },
+      {
+        selection: resolved,
+        top: pane?.scrollTop ?? 0,
+        row,
+        focus,
+        scroll,
+        explainer,
+        contextOpen,
+        reasons,
+      },
     ]);
-    pendingScroll.current = { top: 0, details: !!patch.view && patch.mode !== 'period' };
-    change(patch);
+    pendingScroll.current = { top: 0 };
+    change({ panel: undefined, ...patch });
   }
   function back() {
     const previous = history.at(-1);
@@ -397,32 +497,30 @@ function TeacherAnalytics({ context }: { context?: AnalyticsContext }) {
     const target = pendingScroll.current;
     if (!target || request.loading) return;
     pendingScroll.current = undefined;
-    const pane = root.current?.closest('.teacher-analytics-body');
-    const settings = root.current?.querySelector<HTMLDetailsElement>('.report-settings');
-    if (settings && target.settings !== undefined) settings.open = target.settings;
-    const reasons = root.current?.querySelector<HTMLDetailsElement>('.report-coverage details');
+    const pane = root.current?.querySelector('.teacher-analytics-body');
+    const explainer = root.current?.querySelector<HTMLDetailsElement>('.report-explainer');
+    if (explainer) explainer.open = !!target.explainer;
+    const zoneInfo = root.current?.querySelector<HTMLDetailsElement>('.report-zone');
+    if (zoneInfo) zoneInfo.open = !!target.contextOpen;
+    const reasons = root.current?.querySelector<HTMLDetailsElement>('.report-reasons');
     if (reasons) reasons.open = !!target.reasons;
-    if (pane) {
-      const toolbar = target.details ? root.current?.querySelector('.report-toolbar') : null;
-      const nav = root.current?.querySelector('.report-nav');
-      pane.scrollTop =
-        toolbar && nav
-          ? pane.scrollTop +
-            toolbar.getBoundingClientRect().top -
-            pane.getBoundingClientRect().top -
-            nav.getBoundingClientRect().height -
-            6
-          : target.top;
+    for (const pos of target.scroll ?? []) {
+      root.current?.querySelector('[data-scroll="' + pos.key + '"]')?.scrollTo(pos.left, pos.top);
     }
+    if (pane) pane.scrollTop = target.top;
     const button = target.row
       ? root.current?.querySelector<HTMLElement>(
           `[data-report-row="${CSS.escape(target.row)}"] button`
         )
       : null;
-    const tab = target.details
-      ? root.current?.querySelector<HTMLElement>('.report-toolbar [aria-pressed=true]')
+    const anchor = target.focus
+      ? root.current?.querySelector<HTMLElement>('[data-focus="' + CSS.escape(target.focus) + '"]')
       : null;
-    (button ?? tab ?? root.current)?.focus({ preventScroll: true });
+    (
+      anchor ??
+      button ??
+      root.current?.querySelector<HTMLElement>('.report-nav [aria-pressed=true]')
+    )?.focus({ preventScroll: true });
   }, [selection, request.loading]);
 
   const openPeriod = () => {
@@ -462,17 +560,65 @@ function TeacherAnalytics({ context }: { context?: AnalyticsContext }) {
   const loadError =
     request.error || (!inJournal && !bounds ? 'Выберите период от 1 до 366 дней.' : '');
 
+  const { panel } = selection;
+  function toggle(next: Selection['panel']) {
+    setSelection({ ...resolved, panel: panel === next ? undefined : next });
+  }
+  const shortDate = (value: string) => value.split('-').reverse().join('.');
+  const chosen = options?.students.find((s) => s.isu === isu);
+  const lectureSelect = (
+    <label>
+      {!inJournal && 'Лекция'}
+      <select
+        aria-label="Лекция"
+        value={inJournal ? journalId : lectureId}
+        disabled={!subject || (!inJournal && !report)}
+        onChange={(e) =>
+          change(
+            inJournal
+              ? { journalId: Number(e.target.value), scope: undefined }
+              : { lectureId: Number(e.target.value) }
+          )
+        }
+      >
+        <option value={0}>{inJournal ? 'Выберите лекцию' : 'Все лекции'}</option>
+        {inJournal
+          ? lectures
+              .filter((l) => l.subject_id === subject)
+              .map((l) => (
+                <option key={l.id} value={l.id}>
+                  {formatSchedule(l.date, l.id === journalId ? zone : l.time_zone || siteZone)} · №
+                  {l.id}
+                </option>
+              ))
+          : report?.lectures.map((l) => (
+              <option key={l.lecture_id} value={l.lecture_id}>
+                {formatSchedule(l.date, l.time_zone)} · №{l.lecture_id}
+              </option>
+            ))}
+      </select>
+    </label>
+  );
+  const chips: [string, Partial<Selection>][] = [];
+  if (group) chips.push([group, { group: '' }]);
+  if (isu) chips.push([chosen ? studentName(chosen) + ' · ' + isu : isu, { isu: '' }]);
+  if (selection.query) chips.push(['Поиск «' + selection.query + '»', { query: '' }]);
+  if (!inJournal && lectureId) chips.push(['Лекция №' + lectureId, { lectureId: 0 }]);
+  if (!inJournal && selection.assessment)
+    chips.push([assessmentLabel(selection.assessment), { assessment: '', status: '' }]);
   return (
-    <div className="teacher-report" ref={root} tabIndex={-1}>
+    <div className="teacher-report" ref={root}>
       <nav className="report-nav" aria-label="Раздел аналитики">
+        {onClose && <h2 id="teacher-analytics-title">Аналитика посещаемости</h2>}
         {history.length > 0 && (
-          <button className="report-btn" onClick={back}>
+          <button className="report-btn report-back" onClick={back}>
             Назад
           </button>
         )}
         <div className="report-tabs">
           <button
             className="report-btn"
+            data-focus="journal-tab"
             aria-pressed={inJournal}
             onClick={() =>
               !inJournal &&
@@ -488,6 +634,7 @@ function TeacherAnalytics({ context }: { context?: AnalyticsContext }) {
           </button>
           <button
             className="report-btn"
+            data-focus="period-tab"
             aria-pressed={!inJournal}
             onClick={() => inJournal && openPeriod()}
           >
@@ -506,32 +653,127 @@ function TeacherAnalytics({ context }: { context?: AnalyticsContext }) {
             К текущей лекции
           </button>
         )}
+        {exportData && <ExportButtons data={exportData} />}
+        {onClose && (
+          <button
+            type="button"
+            className="teacher-analytics-close"
+            aria-label="Закрыть аналитику"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        )}
       </nav>
-      <section className={'report-controls ' + mode} aria-label="Фильтры аналитики">
-        <label>
-          Предмет
-          <select
-            aria-label="Предмет"
-            value={subject}
-            onChange={(e) =>
-              change({
-                subject: Number(e.target.value),
-                journalId: 0,
-                scope: undefined,
-                lectureId: 0,
-              })
+      <div className="teacher-analytics-body">
+        {previewControls}
+        <section className={'report-controls ' + mode} aria-label="Фильтры аналитики">
+          <label>
+            <select
+              title={subjectLabel}
+              aria-label="Предмет"
+              value={subject}
+              onChange={(e) =>
+                change({
+                  subject: Number(e.target.value),
+                  journalId: 0,
+                  scope: undefined,
+                  lectureId: 0,
+                })
+              }
+            >
+              <option value={0}>{catalog.loading ? 'Загрузка…' : 'Выберите предмет'}</option>
+              {subjects.map(([id, name]) => (
+                <option key={id} value={id}>
+                  {name} · №{id}
+                </option>
+              ))}
+            </select>
+          </label>
+          {inJournal ? (
+            lectureSelect
+          ) : (
+            <button
+              className="report-btn report-dates"
+              title="Период"
+              aria-expanded={panel === 'dates'}
+              onClick={() => toggle('dates')}
+            >
+              <Icon name="calendar" />
+              {shortDate(from) || 'С'} — {shortDate(to) || 'По'}
+            </button>
+          )}
+          <label>
+            <select
+              title={group || 'Все группы'}
+              aria-label="Группа"
+              value={group}
+              disabled={!options}
+              onChange={(e) => change({ group: e.target.value })}
+            >
+              <option value="">Все группы</option>
+              {options?.groups.map((g) => (
+                <option key={g} value={g}>
+                  {g}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            className="report-btn"
+            aria-expanded={panel === 'filters'}
+            onClick={() => toggle('filters')}
+          >
+            <Icon name="filters" />
+            Фильтры
+          </button>
+          {!inJournal && (
+            <>
+              <PeriodSelector
+                view={selection.view}
+                select={(view) => navigate({ view, status: '', descending: false })}
+              />
+              <button
+                className="report-btn"
+                aria-expanded={panel === 'settings'}
+                onClick={() => toggle('settings')}
+              >
+                Расчёт
+              </button>
+            </>
+          )}
+          {inJournal && current && context?.runId && (
+            <div className="report-tabs" role="group" aria-label="Охват">
+              <button
+                className="report-btn"
+                aria-pressed={!!runId}
+                onClick={() => change({ scope: 'run' })}
+              >
+                {active ? 'Текущий запуск' : 'Завершённый запуск'}
+              </button>
+              <button
+                className="report-btn"
+                aria-pressed={!runId}
+                onClick={() => change({ scope: 'lecture' })}
+              >
+                Вся лекция
+              </button>
+            </div>
+          )}
+          <button
+            className="report-btn"
+            aria-label="Обновить"
+            title="Обновить"
+            onClick={refresh}
+            disabled={
+              !subject || request.loading || (inJournal && !journalId) || (!inJournal && !bounds)
             }
           >
-            <option value={0}>{catalog.loading ? 'Загрузка…' : 'Выберите предмет'}</option>
-            {subjects.map(([id, name]) => (
-              <option key={id} value={id}>
-                {name} · №{id}
-              </option>
-            ))}
-          </select>
-        </label>
-        {!inJournal && (
-          <>
+            <Icon name="refresh" />
+          </button>
+        </section>
+        {panel === 'dates' && !inJournal && (
+          <div className="report-expand">
             <label>
               Период с
               <input type="date" value={from} onChange={(e) => change({ from: e.target.value })} />
@@ -540,218 +782,190 @@ function TeacherAnalytics({ context }: { context?: AnalyticsContext }) {
               Период по
               <input type="date" value={to} onChange={(e) => change({ to: e.target.value })} />
             </label>
-          </>
-        )}
-        <label>
-          Лекция
-          <select
-            aria-label="Лекция"
-            value={inJournal ? journalId : lectureId}
-            disabled={!subject || (!inJournal && !report)}
-            onChange={(e) =>
-              change(
-                inJournal
-                  ? { journalId: Number(e.target.value), scope: undefined }
-                  : { lectureId: Number(e.target.value) }
-              )
-            }
-          >
-            <option value={0}>{inJournal ? 'Выберите лекцию' : 'Все лекции'}</option>
-            {inJournal
-              ? lectures
-                  .filter((l) => l.subject_id === subject)
-                  .map((l) => (
-                    <option key={l.id} value={l.id}>
-                      {formatSchedule(l.date, l.id === journalId ? zone : l.time_zone || siteZone)}{' '}
-                      · №{l.id}
-                    </option>
-                  ))
-              : report?.lectures.map((l) => (
-                  <option key={l.lecture_id} value={l.lecture_id}>
-                    {formatSchedule(l.date, l.time_zone)} · №{l.lecture_id}
-                  </option>
-                ))}
-          </select>
-        </label>
-        <label>
-          Группа
-          <select
-            aria-label="Группа"
-            value={group}
-            disabled={!options}
-            onChange={(e) => change({ group: e.target.value })}
-          >
-            <option value="">Все группы</option>
-            {options?.groups.map((g) => (
-              <option key={g} value={g}>
-                {g}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Студент
-          <select
-            aria-label="Студент"
-            value={isu}
-            disabled={!options}
-            onChange={(e) => change({ isu: e.target.value })}
-          >
-            <option value="">Все студенты</option>
-            {options?.students.map((s) => (
-              <option key={s.isu} value={s.isu}>
-                {studentName(s)} · {s.isu}
-              </option>
-            ))}
-          </select>
-        </label>
-      </section>
-      {catalog.error && (
-        <p className="report-error" role="alert">
-          {catalog.error}{' '}
-          <button className="report-btn" onClick={catalog.retry}>
-            Повторить загрузку списка
-          </button>
-        </p>
-      )}
-      <div className="report-actions">
-        {inJournal && current && context?.runId && (
-          <div className="report-tabs" role="group" aria-label="Охват">
-            <button
-              className="report-btn"
-              aria-pressed={!!runId}
-              onClick={() => change({ scope: 'run' })}
-            >
-              {active ? 'Текущий запуск' : 'Завершённый запуск'}
-            </button>
-            <button
-              className="report-btn"
-              aria-pressed={!runId}
-              onClick={() => change({ scope: 'lecture' })}
-            >
-              Вся лекция
+            <button className="report-btn" onClick={() => toggle('dates')}>
+              Готово
             </button>
           </div>
         )}
-        {!inJournal && (
-          <label className="report-assessment">
-            Оценка данных
-            <select
-              aria-label="Оценка данных"
-              value={selection.assessment}
-              onChange={(e) =>
-                change({ assessment: e.target.value as Assessment | '', status: '' })
-              }
-            >
-              <option value="">Все занятия</option>
-              {(['final', 'provisional', 'incomplete', 'not_started'] as const).map((value) => (
-                <option key={value} value={value}>
-                  {assessmentLabel(value)}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-        {(!inJournal || !journal) && (
-          <button className="report-btn" onClick={reset}>
-            Сбросить фильтры
-          </button>
-        )}
-        <button
-          className="report-btn"
-          onClick={refresh}
-          disabled={
-            !subject || request.loading || (inJournal && !journalId) || (!inJournal && !bounds)
-          }
-        >
-          Обновить
-        </button>
-        {exportData && <ExportButtons data={exportData} />}
-      </div>
-      {!inJournal && (
-        <PeriodSettings
-          key={resetRevision}
-          config={config}
-          onApply={(next) => change({ config: next })}
-        />
-      )}
-      {tooEarly && (
-        <p className="report-hint">
-          Плановое время выбранной лекции ещё не наступило. До этого момента её отметки видны только
-          в журнале.
-        </p>
-      )}
-      {loadError ? (
-        <p className="report-error" role="alert">
-          {loadError}{' '}
-          {request.error && (
-            <button className="report-btn" onClick={refresh}>
-              Повторить
-            </button>
-          )}
-        </p>
-      ) : !subject || (inJournal && !journalId) ? (
-        <p className="report-empty">
-          {!subject ? 'Выберите предмет.' : 'Выберите лекцию, чтобы открыть журнал.'}
-        </p>
-      ) : request.loading ? (
-        <p className="report-empty" role="status">
-          {inJournal ? 'Загружаем журнал…' : 'Загружаем отчёт…'}
-        </p>
-      ) : (
-        <>
-          <p className="report-hint report-context">
-            {preliminary && <strong>Промежуточный отчёт · </strong>}
-            {journal ? (
-              <>
-                {(!current || !context?.runId) && 'Вся лекция · '}
-                {stateLabels[journal.state]} · {runCount(journal.run_count)} ·{' '}
-                {journal.scope === 'run' && active && context?.streaming
-                  ? 'Живые отметки'
-                  : Number.isFinite(Date.parse(journal.server_now))
-                    ? 'Обновлено ' + formatTime(journal.server_now, zone)
-                    : 'Время обновления неизвестно'}{' '}
-                · {zone}
-              </>
-            ) : (
-              <>Даты и недели по местному времени площадки{zones && ' · ' + zones}</>
+        {panel === 'filters' && (
+          <div className="report-expand">
+            {!inJournal && lectureSelect}
+            <label>
+              Студент
+              <select
+                aria-label="Студент"
+                value={isu}
+                disabled={!options}
+                onChange={(e) => change({ isu: e.target.value })}
+              >
+                <option value="">Все студенты</option>
+                {options?.students.map((s) => (
+                  <option key={s.isu} value={s.isu}>
+                    {studentName(s)} · {s.isu}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {!inJournal && (
+              <label>
+                Оценка данных
+                <select
+                  aria-label="Оценка данных"
+                  value={selection.assessment}
+                  onChange={(e) =>
+                    change({ assessment: e.target.value as Assessment | '', status: '' })
+                  }
+                >
+                  <option value="">Все занятия</option>
+                  {(['final', 'provisional', 'incomplete', 'not_started'] as const).map((value) => (
+                    <option key={value} value={value}>
+                      {assessmentLabel(value)}
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
-            {' · '}Состав групп на сегодня
+            {!chips.length && (
+              <button className="report-btn" onClick={reset}>
+                Сбросить фильтры
+              </button>
+            )}
+            <button className="report-btn" onClick={() => toggle('filters')}>
+              Готово
+            </button>
+          </div>
+        )}
+        {panel === 'settings' && !inJournal && (
+          <PeriodSettings
+            key={resetRevision}
+            config={config}
+            onApply={(next) => change({ config: next, panel: undefined })}
+          />
+        )}
+        {chips.length > 0 && (
+          <div className="report-chips">
+            {chips.map(([text, patch]) => (
+              <button
+                key={Object.keys(patch)[0]}
+                className="report-link"
+                onClick={() => change(patch)}
+              >
+                {text} ×
+              </button>
+            ))}
+            <button className="report-link" onClick={reset}>
+              Сбросить фильтры
+            </button>
+          </div>
+        )}
+
+        {catalog.error && (
+          <p className="report-error" role="alert">
+            {catalog.error}{' '}
+            <button className="report-btn" onClick={catalog.retry}>
+              Повторить загрузку списка
+            </button>
           </p>
-          {journal && (
-            <LectureJournalTable
-              key={journal.lecture_id}
-              journal={journal}
-              wide
-              incomplete={incomplete}
-              group={group}
-              isu={isu}
-              query={filters.query}
-              onQueryChange={(query) => change({ query })}
-              onReset={reset}
-            />
-          )}
-          {!inJournal && scoped && (
-            <TeacherPeriod
-              state={resolved}
-              report={scoped}
-              rules={rules}
-              change={change}
-              navigate={navigate}
-              reset={reset}
-              openJournal={(id, item) =>
-                navigate({
-                  mode: 'journal',
-                  journalId: id,
-                  scope: 'lecture',
-                  status: '',
-                  ...(item ? { group: item.group_code, isu: item.isu, query: '' } : {}),
-                })
-              }
-            />
-          )}
-        </>
-      )}
+        )}
+        {tooEarly && (
+          <p className="report-hint">
+            Плановое время выбранной лекции ещё не наступило. До этого момента её отметки видны
+            только в журнале.
+          </p>
+        )}
+        {loadError ? (
+          <p className="report-error" role="alert">
+            {loadError}{' '}
+            {request.error && (
+              <button className="report-btn" onClick={refresh}>
+                Повторить
+              </button>
+            )}
+          </p>
+        ) : !subject || (inJournal && !journalId) ? (
+          <p className="report-empty">
+            {!subject ? 'Выберите предмет.' : 'Выберите лекцию, чтобы открыть журнал.'}
+          </p>
+        ) : request.loading ? (
+          <p className="report-empty" role="status">
+            {inJournal ? 'Загружаем журнал…' : 'Загружаем отчёт…'}
+          </p>
+        ) : (
+          <>
+            {journal && (
+              <>
+                <div className="report-hint report-context">
+                  {preliminary && <strong>Промежуточный отчёт · </strong>}
+                  {(!current || !context?.runId) && 'Вся лекция · '}
+                  {stateLabels[journal.state]} · {runCount(journal.run_count)} ·{' '}
+                  {journal.scope === 'run' && active && context?.streaming
+                    ? 'Живые отметки'
+                    : Number.isFinite(Date.parse(journal.server_now))
+                      ? 'Обновлено ' + formatTime(journal.server_now, zone)
+                      : 'Время обновления неизвестно'}{' '}
+                  · {zone} · Состав групп на сегодня
+                </div>
+                <LectureJournalTable
+                  key={journal.lecture_id}
+                  journal={journal}
+                  wide
+                  incomplete={incomplete}
+                  group={group}
+                  isu={isu}
+                  query={filters.query}
+                  onQueryChange={(query) => change({ query })}
+                />
+              </>
+            )}
+            {!inJournal && scoped && (
+              <TeacherPeriod
+                zones={zones || periodZone}
+                preliminary={preliminary}
+                state={resolved}
+                report={scoped}
+                rules={rules}
+                change={change}
+                navigate={navigate}
+                reset={reset}
+                openWeek={(week) => {
+                  const source = 'week-' + week.start;
+                  if (week.ids.length === 1)
+                    navigate(
+                      { mode: 'journal', journalId: week.ids[0], scope: 'lecture', status: '' },
+                      source
+                    );
+                  else
+                    navigate(
+                      {
+                        view: 'lectures',
+                        from: week.start > from ? week.start : from,
+                        to: week.end < to ? week.end : to,
+                        descending: false,
+                      },
+                      source
+                    );
+                }}
+                openJournal={(id, item, focus) =>
+                  navigate(
+                    {
+                      mode: 'journal',
+                      journalId: id,
+                      scope: 'lecture',
+                      status: '',
+                      ...journalFilters(
+                        filters,
+                        selection.view === 'summary' ? 'matrix' : 'table',
+                        item
+                      ),
+                    },
+                    focus
+                  )
+                }
+              />
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

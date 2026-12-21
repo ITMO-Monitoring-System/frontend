@@ -310,7 +310,7 @@ export default function LectureView({ previewControls }: { previewControls?: Rea
   const [syncingLectureId, setSyncingLectureId] = useState<number | null>(null)
   const [statusSyncError, setStatusSyncError] = useState('')
   const teacherIsu = String(user?.isu ?? user?.id ?? '')
-  const [analytics, setAnalytics] = useState<{ lecture: Lecture; lectures: Lecture[]; runId?: string } | null>(null)
+  const [analytics, setAnalytics] = useState<'period' | { lecture: Lecture; lectures: Lecture[]; runId?: string } | null>(null)
   const sessionExport = useRef<AbortController | null>(null)
   const lecturesExport = useRef<AbortController | null>(null)
 
@@ -329,7 +329,8 @@ export default function LectureView({ previewControls }: { previewControls?: Rea
     const trigger = origin.trigger
     const target = trigger instanceof HTMLButtonElement && card?.contains(trigger) && !trigger.disabled
       ? trigger
-      : card?.querySelector<HTMLButtonElement>('.catalog-open:enabled')
+      : card?.querySelector<HTMLButtonElement>('.catalog-title')
+        ?? page.querySelector<HTMLButtonElement>('.catalog-session button')
     if (target) {
       target.focus({ preventScroll: true })
       const bounds = target.getBoundingClientRect()
@@ -1592,6 +1593,7 @@ export default function LectureView({ previewControls }: { previewControls?: Rea
 
   const dialog = useMemo(() => {
     if (!analytics) return null
+    if (analytics === 'period') return <TeacherAnalyticsDialog onClose={() => setAnalytics(null)} />
     const sameRun = analytics.runId === runId && analytics.lecture.id === lectureId
     const live = sameRun ? journal : undefined
     return <TeacherAnalyticsDialog
@@ -1670,6 +1672,7 @@ export default function LectureView({ previewControls }: { previewControls?: Rea
         syncingId={syncingLectureId}
         onRetry={() => { void loadTeacherLectures() }}
         onCreate={() => setForm({})}
+        onAnalytics={lecture => setAnalytics(lecture ? { lecture, lectures } : 'period')}
         onEdit={lecture => setForm({ lecture })}
         onDelete={lecture => { void removeLecture(lecture) }}
         onOpen={lecture => openLecture(lecture, { action: 'open' })}

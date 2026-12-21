@@ -40,24 +40,7 @@ export default function TeacherAnalyticsDialog({
         onClose();
       }}
     >
-      <header className="teacher-analytics-heading">
-        <div>
-          <span>Кабинет преподавателя · Отчёты</span>
-          <h2 id="teacher-analytics-title">Аналитика посещаемости</h2>
-        </div>
-        <button
-          type="button"
-          className="teacher-analytics-close"
-          aria-label="Закрыть аналитику"
-          onClick={onClose}
-        >
-          ×
-        </button>
-      </header>
-      <div className="teacher-analytics-body">
-        {previewControls}
-        <TeacherAnalytics context={context} />
-      </div>
+      <TeacherAnalytics context={context} onClose={onClose} previewControls={previewControls} />
     </dialog>
   );
 }

@@ -28,39 +28,6 @@ html:has(.teacher-analytics-dialog[open]) {
   backdrop-filter: blur(3px);
 }
 
-.teacher-analytics-heading {
-  display: flex;
-  flex-shrink: 0;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 16px 24px;
-  background: #fff;
-  border-bottom: 1px solid #e2e8f0;
-}
-
-.teacher-analytics-heading span {
-  color: #64748b;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-}
-
-.teacher-analytics-heading h2 {
-  margin: 4px 0 0;
-  font-size: 24px;
-  line-height: 1.25;
-  letter-spacing: -0.025em;
-}
-
-.teacher-analytics-heading p {
-  margin: 4px 0 0;
-  color: #64748b;
-  font-size: 13px;
-  line-height: 1.5;
-}
-
 .teacher-analytics-close {
   display: grid;
   place-items: center;
@@ -78,23 +45,24 @@ html:has(.teacher-analytics-dialog[open]) {
 
 .teacher-analytics-body {
   min-height: 0;
-  padding: 0 24px 20px;
+  padding: 0 22px 20px;
   overflow: auto;
   overscroll-behavior: contain;
-  scroll-padding-block: 68px 8px;
+  scroll-padding-block: 8px;
+}
+
+/* Keep the initial spacing outside the sticky table headers' scroll offset. */
+.teacher-analytics-body > :first-child {
+  margin-top: 14px;
 }
 
 .teacher-report {
   color: #17243b;
   overflow-wrap: anywhere;
-}
-
-.teacher-analytics-body > .teacher-report {
-  padding-top: 8px;
-}
-
-.analytics-card-content > .teacher-report {
-  padding: 16px 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .teacher-report h3,
@@ -105,62 +73,39 @@ html:has(.teacher-analytics-dialog[open]) {
   letter-spacing: -0.01em;
 }
 
-.teacher-report .report-section-title {
-  margin: 20px 0 10px;
-  font-size: 17px;
-}
-
-.report-nav,
-.report-actions,
-.report-export,
-.report-toolbar {
+.report-export > div {
+  padding: 14px;
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
   display: flex;
   gap: 8px;
-  align-items: center;
   flex-wrap: wrap;
-}
-
-.report-nav {
-  position: sticky;
-  top: 0;
-  z-index: 3;
-  background: #f8fafc;
-  margin-bottom: 4px;
-  padding-block: 8px;
-}
-
-.report-home,
-.report-export {
-  margin-inline-start: auto;
-}
-
-.report-export {
+  width: 230px;
   color: #475569;
-  font-size: 12px;
+  border: 1px solid #dce3ed;
+  border-radius: 12px;
+  background: white;
+  box-shadow: 0 12px 30px #17243b1a;
 }
 
-.report-actions {
-  margin-top: 12px;
+.report-export span {
+  width: 100%;
 }
 
-.teacher-report .report-assessment {
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-}
-
-.report-assessment select {
-  width: auto;
-  min-height: 40px;
+.report-metrics > div > span {
+  font-weight: 600;
+  color: #475569;
+  font-size: 13px;
 }
 
 .report-coverage {
   display: flex;
   flex-wrap: wrap;
   gap: 5px 16px;
-  margin: 10px 0;
+  margin: 8px 0 12px;
   color: #64748b;
-  font-size: 13px;
+  font-size: 12px;
   line-height: 1.5;
 }
 
@@ -203,28 +148,13 @@ html:has(.teacher-analytics-dialog[open]) {
 
 .report-weekly {
   padding: 14px 16px;
-  margin-top: 12px;
+  min-width: 0;
 }
 
-.report-controls,
 .report-settings-form {
   display: grid;
-  align-items: end;
   gap: 12px;
-}
-
-.report-controls.journal {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 0.8fr) minmax(0, 1.5fr);
-}
-
-.report-controls.period {
-  grid-template-columns: minmax(0, 1fr) repeat(2, 148px) minmax(0, 1.4fr) minmax(0, 0.85fr) minmax(
-      0,
-      1.3fr
-    );
-}
-
-.report-settings-form {
+  align-items: end;
   grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
   margin: 12px 0;
 }
@@ -243,8 +173,8 @@ html:has(.teacher-analytics-dialog[open]) {
 .teacher-report select {
   width: 100%;
   min-width: 0;
-  min-height: 42px;
-  padding: 9px 10px;
+  min-height: 36px;
+  padding: 7px 10px;
   border: 1px solid #dce3ed;
   border-radius: 9px;
   color: #17243b;
@@ -257,8 +187,8 @@ html:has(.teacher-analytics-dialog[open]) {
 }
 
 .report-btn {
-  min-height: 40px;
-  padding: 8px 14px;
+  min-height: 36px;
+  padding: 7px 11px;
   border: 1px solid #dce3ed;
   border-radius: 9px;
   background: #fff;
@@ -268,6 +198,10 @@ html:has(.teacher-analytics-dialog[open]) {
   line-height: 1.4;
   font-weight: 600;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
 }
 
 .report-export .report-btn {
@@ -278,7 +212,8 @@ html:has(.teacher-analytics-dialog[open]) {
 }
 
 .report-tabs .report-btn {
-  min-height: 36px;
+  min-height: 30px;
+  padding: 5px 11px;
   border-color: transparent;
   background: transparent;
 }
@@ -296,10 +231,10 @@ html:has(.teacher-analytics-dialog[open]) {
 }
 
 .report-tabs .report-btn[aria-pressed='true'] {
-  border-color: #4f46e5;
+  border-color: #e2e8f0;
   background: #fff;
   color: #4338ca;
-  box-shadow: 0 2px 6px #17243b06;
+  box-shadow: 0 2px 6px #17243b12;
 }
 
 .teacher-report :is(button, select):disabled {
@@ -317,19 +252,6 @@ html:has(.teacher-analytics-dialog[open]) {
 .teacher-analytics-body:focus-visible {
   outline: 2px solid #4f46e5;
   outline-offset: -2px;
-}
-
-.report-settings {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid #e9edf4;
-}
-
-.report-settings summary {
-  cursor: pointer;
-  font-size: 13px;
-  color: #475569;
-  line-height: 1.5;
 }
 
 .report-hint {
@@ -369,10 +291,10 @@ html:has(.teacher-analytics-dialog[open]) {
 }
 
 .report-metrics > div {
-  padding: 14px 16px;
+  padding: 11px 16px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 3px;
   color: #64748b;
   font-size: 12px;
   line-height: 1.45;
@@ -390,37 +312,10 @@ html:has(.teacher-analytics-dialog[open]) {
   font-size: 12px;
 }
 
-.report-metrics > div:nth-child(2) {
+.report-metrics > div:first-child {
   border-color: #c7d2fe;
   background: #eef2ff;
   color: #475569;
-}
-
-.report-week-list {
-  display: grid;
-  gap: 12px;
-  max-height: 220px;
-  overflow-y: auto;
-  padding-right: 6px;
-}
-
-.report-week {
-  display: grid;
-  grid-template-columns: 92px minmax(0, 1fr) 58px minmax(76px, auto);
-  gap: 12px;
-  align-items: center;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  color: #64748b;
-}
-
-.report-week small,
-.report-week strong {
-  text-align: right;
-}
-
-.report-week small {
-  font-size: 12px;
 }
 
 .report-context strong,
@@ -428,8 +323,7 @@ html:has(.teacher-analytics-dialog[open]) {
   color: #92400e;
 }
 
-.report-week strong,
-.report-metrics > div:nth-child(2) strong {
+.report-metrics > div:first-child strong {
   color: #4338ca;
 }
 
@@ -520,7 +414,7 @@ html:has(.teacher-analytics-dialog[open]) {
 
 .report-table th {
   position: sticky;
-  top: 60px;
+  top: 0;
   z-index: 1;
   border-color: #dce3ed;
   background: #f1f5f9;
@@ -605,6 +499,14 @@ html:has(.teacher-analytics-dialog[open]) {
   background: #eef2ff;
 }
 
+.report-pagination > span:first-child {
+  margin-right: auto;
+}
+
+.report-metrics > div:first-child span {
+  color: var(--accent-2);
+}
+
 .report-pagination {
   display: flex;
   justify-content: flex-end;
@@ -614,16 +516,6 @@ html:has(.teacher-analytics-dialog[open]) {
   margin-top: 12px;
   color: #64748b;
   font-size: 13px;
-}
-
-.report-pagination > span:first-child {
-  margin-right: auto;
-}
-
-@media (width <= 1060px) {
-  .report-controls.period {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 
 @media (width <= 1000px) {
@@ -638,8 +530,8 @@ html:has(.teacher-analytics-dialog[open]) {
     padding: 0 16px 16px;
   }
 
-  .teacher-analytics-heading {
-    padding: 14px 16px;
+  .teacher-analytics-body > :first-child {
+    margin-top: 12px;
   }
 
   .report-table-scroll {
@@ -722,24 +614,6 @@ html:has(.teacher-analytics-dialog[open]) {
   }
 }
 
-@media (width <= 740px), (height <= 480px) {
-  .teacher-analytics-heading {
-    align-items: center;
-    gap: 10px;
-    padding: 12px 14px;
-  }
-
-  .teacher-analytics-heading h2 {
-    margin: 0;
-    font-size: 20px;
-  }
-
-  .teacher-analytics-heading p,
-  .teacher-analytics-heading span {
-    display: none;
-  }
-}
-
 @media (width <= 740px) {
   .teacher-analytics-dialog {
     max-width: calc(100% - 16px);
@@ -751,161 +625,8 @@ html:has(.teacher-analytics-dialog[open]) {
     padding: 0 12px 12px;
   }
 
-  .teacher-analytics-body > .teacher-report {
-    padding-top: 12px;
-  }
-
-  .report-tabs .report-btn,
-  .report-actions .report-btn,
-  .report-nav .report-btn {
-    padding: 7px;
-  }
-}
-
-@media (width <= 700px) {
-  .report-controls.journal,
-  .report-controls.period {
-    gap: 8px;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .report-settings-form > .report-btn {
-    grid-column: 1 / -1;
-  }
-
-  .report-nav,
-  .report-actions {
-    gap: 4px;
-  }
-
-  .report-actions .report-tabs {
-    flex-grow: 1;
-  }
-
-  .report-nav .report-tabs button,
-  .report-actions .report-tabs button {
-    flex: 1 1 auto;
-  }
-
-  .teacher-analytics-body {
-    scroll-padding-block-start: 112px;
-  }
-
-  .report-toolbar .report-tabs button:last-child {
-    grid-column: 1 / -1;
-  }
-
-  .report-toolbar .report-tabs,
-  .report-tabs.report-status-filter {
-    width: 100%;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .teacher-report :is(input, select) {
-    font-size: 16px;
-    min-height: 40px;
-    padding: 7px 6px;
-  }
-
-  .report-controls label {
-    gap: 4px;
-  }
-
-  .teacher-report:has(.report-summary) {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .report-summary {
-    display: contents;
-  }
-
-  .report-nav {
-    order: -4;
-  }
-
-  .report-context,
-  .report-variant {
-    order: -3;
-  }
-
-  .report-coverage {
-    order: -1;
-    gap: 5px 10px;
-  }
-
-  .teacher-report .report-assessment {
-    width: 100%;
-    justify-content: space-between;
-  }
-
-  .report-assessment select {
-    max-width: 62%;
-  }
-
-  .report-summary .report-section-title {
-    order: -2;
-    margin-top: 8px;
-  }
-
-  .report-metrics {
-    gap: 8px;
-  }
-
-  .report-summary .report-metrics {
-    order: -2;
-    margin-bottom: 4px;
-  }
-
-  .report-controls > label:first-child,
-  .report-controls.journal > label:nth-child(2),
-  .report-controls.period > label:nth-child(4) {
-    grid-column: 1 / -1;
-  }
-
-  .report-export {
-    width: 100%;
-    margin-top: 4px;
-  }
-
-  .report-export > span:first-child {
-    margin-right: auto;
-  }
-
-  .report-tabs .report-btn {
-    min-height: 38px;
-  }
-
-  .report-nav:has(> button:first-child) .report-tabs {
-    flex-grow: 1;
-  }
-
-  .report-nav:has(> button:first-child) .report-home {
-    margin: 0;
-    width: 100%;
-    padding: 2px;
-    min-height: 28px;
-    border: 0;
-    background: transparent;
-    color: #4338ca;
-  }
-
-  .report-table tbody {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .report-metrics > div {
-    padding: 10px;
-  }
-
-  .report-metrics strong {
-    font-size: 23px;
-  }
-
-  .report-week {
-    grid-template-columns: 80px minmax(0, 1fr) auto auto;
-    gap: 6px;
+  .teacher-analytics-body > :first-child {
+    margin-top: 10px;
   }
 }
 
@@ -931,20 +652,309 @@ html:has(.teacher-analytics-dialog[open]) {
     max-height: calc(100dvh - 12px);
   }
 
-  .teacher-analytics-heading {
-    padding-block: 7px;
-  }
-
-  .teacher-analytics-heading h2 {
-    font-size: 18px;
-  }
-
-  .report-week-list {
-    max-height: 42dvh;
-  }
-
   .report-table tbody tr {
     gap: 4px;
     padding: 10px;
+  }
+}
+
+.teacher-analytics-dialog .teacher-report {
+  height: min(840px, calc(100dvh - 42px));
+}
+
+.report-nav,
+.report-actions,
+.report-controls,
+.report-expand,
+.report-toolbar,
+.report-chips,
+.overview-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.report-nav {
+  background: white;
+  border-bottom: 1px solid #e2e8f0;
+  padding: 12px 22px;
+  z-index: 4;
+}
+
+.report-nav h2 {
+  font-size: 20px;
+  letter-spacing: -0.03em;
+  margin: 0 10px 0 0;
+}
+
+.report-home {
+  margin-left: auto;
+  color: var(--accent-2);
+  border-color: transparent;
+}
+
+.report-export {
+  position: relative;
+  font-size: 13px;
+}
+
+.report-export summary {
+  list-style: none;
+  color: var(--accent-2);
+}
+
+.report-export summary::-webkit-details-marker {
+  display: none;
+}
+
+.report-export button {
+  flex: 1;
+}
+
+.report-controls > label {
+  flex: 1 1 125px;
+  gap: 0;
+}
+
+.report-expand label {
+  flex: 1 1 180px;
+}
+
+.report-controls.journal > label:nth-child(2) {
+  flex: 1.4 1 222px;
+}
+
+.report-controls > select {
+  max-width: 192px;
+}
+
+.report-controls select {
+  font-size: 13px;
+  font-weight: 500;
+  height: 36px;
+  padding: 5px 8px;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.report-controls .report-btn[aria-expanded='true'],
+.report-chips button:not(:last-child) {
+  color: var(--accent-2);
+  border-color: #c7d2fe;
+  background: #eef2ff;
+}
+
+.report-chips {
+  margin-top: 10px;
+  font-size: 12px;
+}
+
+.report-chips button:not(:last-child) {
+  padding: 5px 9px;
+  border-radius: 7px;
+}
+
+.report-expand,
+.report-settings {
+  padding: 14px;
+  margin-top: 10px;
+  border-radius: 12px;
+  border: 1px solid #e2e8f0;
+  background: white;
+  font-size: 13px;
+}
+
+.report-expand {
+  align-items: end;
+}
+
+.report-toolbar h3,
+.overview-title h3 {
+  margin: 0;
+}
+
+.report-toolbar input,
+.overview-title input {
+  flex: 0 1 260px;
+  margin-left: auto;
+}
+
+.report-context {
+  margin-block: 8px;
+}
+
+.report-zone:not([open]) {
+  margin-left: auto;
+}
+
+.report-coverage details[open] {
+  flex-basis: 100%;
+}
+
+@media (width > 900px) {
+  .report-table :is(td, th):nth-child(n + 4),
+  .report-table[data-view='groups'] :is(td, th):nth-child(n + 2) {
+    text-align: right;
+  }
+}
+
+@media (width <= 1040px) {
+  .report-nav h2 {
+    font-size: 17px;
+  }
+
+  .report-nav {
+    padding: 10px 14px;
+    gap: 6px;
+  }
+
+  .report-controls {
+    gap: 7px;
+  }
+
+  .report-controls > select {
+    max-width: 160px;
+  }
+
+  .report-controls > label {
+    flex-basis: 150px;
+  }
+
+  .report-home {
+    font-size: 12px;
+    padding: 4px;
+  }
+}
+
+@media (width <= 860px) {
+  .report-nav h2 {
+    flex: 1;
+    min-width: 45%;
+    overflow-wrap: normal;
+  }
+
+  .report-nav .report-tabs {
+    order: 4;
+    flex: 1 1 65%;
+  }
+
+  .report-nav .report-tabs button {
+    flex: 1;
+  }
+
+  .report-home {
+    order: 5;
+  }
+
+  .teacher-analytics-dialog .teacher-report {
+    height: calc(100dvh - 18px);
+  }
+
+  .report-controls .report-tabs {
+    order: 1;
+  }
+}
+
+@media (width <= 700px) {
+  .report-table tbody {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .report-tabs.report-status-filter {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .report-metrics {
+    gap: 8px;
+  }
+
+  .report-metrics > div {
+    padding: 10px;
+  }
+
+  .report-metrics strong {
+    font-size: 22px;
+  }
+
+  .report-expand label {
+    flex-basis: 100%;
+  }
+
+  .report-controls > label:nth-child(3) {
+    flex: 1 1 120px;
+  }
+
+  .report-controls > label:first-child,
+  .report-controls.journal > label:nth-child(2),
+  .report-dates {
+    flex: 1 1 100%;
+  }
+
+  .report-controls .report-tabs {
+    flex: 1 1 100%;
+  }
+
+  .report-controls .report-tabs button {
+    flex: 1;
+    padding-inline: 5px;
+  }
+
+  .report-controls > select {
+    max-width: none;
+    flex: 1 1 135px;
+  }
+
+  .teacher-report .report-controls select {
+    font-size: 16px;
+  }
+
+  .report-nav {
+    padding: 8px 10px;
+  }
+
+  .report-nav .report-btn {
+    padding: 5px 7px;
+    font-size: 12px;
+  }
+
+  .report-nav .report-home {
+    min-height: 26px;
+    margin: auto;
+  }
+
+  .report-nav h2 {
+    margin: 0;
+    font-size: 16px;
+  }
+
+  .report-toolbar input,
+  .overview-title input {
+    flex-basis: 100%;
+  }
+
+  .report-settings-form {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (width <= 860px) {
+  .report-nav .report-back {
+    order: 3;
+  }
+
+  .report-export > div {
+    max-width: 65vw;
+  }
+}
+
+@media (width <= 360px) {
+  .report-export summary svg {
+    display: none;
+  }
+
+  .report-nav h2 {
+    font-size: 14px;
   }
 }
