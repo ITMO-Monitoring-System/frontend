@@ -330,6 +330,7 @@ export default function LectureView({ previewControls }: { previewControls?: Rea
     const target = trigger instanceof HTMLButtonElement && card?.contains(trigger) && !trigger.disabled
       ? trigger
       : card?.querySelector<HTMLButtonElement>('.catalog-title')
+        ?? page.querySelector<HTMLButtonElement>('.catalog-session button')
     if (target) {
       target.focus({ preventScroll: true })
       const bounds = target.getBoundingClientRect()

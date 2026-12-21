@@ -239,6 +239,24 @@ section.lecture-catalog {
   border-radius: 8px;
   letter-spacing: normal;
 }
+
+.catalog-session {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: #eef2ff;
+  color: #4338ca;
+  font-size: 14px;
+}
+
+.catalog-session strong {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
 .catalog-sheet {
   background: white;
   border: 1px solid #e2e8f0;

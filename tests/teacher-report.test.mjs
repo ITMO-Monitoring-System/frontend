@@ -8,6 +8,7 @@ import {
   defaultConfig,
   filterReport,
   initialPeriod,
+  journalFilters,
   periodBounds,
   reportBuckets,
   reportCoverage,
@@ -234,6 +235,46 @@ test('empty groups, duplicate names, preserved selections and compatible parent 
   const filtered = filterReport(report, 0, { ...selected, status: 'absent' }, rules);
   assert.equal(filtered.items.length, 0);
   assert.equal(filtered.lectures.length, 0);
+});
+
+test('opening a lecture keeps student and search filters in the journal and both exports', () => {
+  for (const selection of [
+    { query: first.isu },
+    { isu: first.isu },
+    { group: first.group_code, isu: first.isu, query: first.last_name },
+  ]) {
+    const current = { ...clearFilters, ...selection };
+    const filters = { ...clearFilters, ...journalFilters(current, 'table') };
+    assert.deepEqual(filters, current);
+    const scoped = filterReport(report, lecture.lecture_id, filters, rules);
+    const [params, details] = analyticsSheets({
+      subject: 'Физика',
+      zone,
+      preliminary: false,
+      filters,
+      report: scoped,
+      journal,
+      incomplete: false,
+    });
+    assert.equal(details.rows.length, 2);
+    assert.equal(cell(details, 'ИСУ'), first.isu);
+    const csv = encodeCsv([...params.rows, [], ...details.rows]);
+    assert.ok(csv.includes(first.isu));
+    assert.ok(!csv.includes(report.items[1].isu));
+  }
+});
+
+test('matrix columns open the group, cells open one student, details also select the row group', () => {
+  const selected = { ...clearFilters, group: first.group_code, isu: first.isu, query: first.isu };
+  const group = { group: first.group_code, isu: '', query: '' };
+  assert.deepEqual(journalFilters(selected, 'matrix'), group);
+  assert.deepEqual(journalFilters(selected, 'matrix', first), { ...group, isu: first.isu });
+  assert.deepEqual(journalFilters(clearFilters, 'matrix', first), {
+    group: '',
+    isu: first.isu,
+    query: '',
+  });
+  assert.deepEqual(journalFilters(clearFilters, 'table', first), { ...group, isu: first.isu });
 });
 
 test('filtered exports contain all pages, precise timestamps and ISU, unknown duration remains blank', () => {

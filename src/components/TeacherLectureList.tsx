@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import './teacher-catalog.css';
 import { dateKey, formatTime, siteZone } from '../utils/lectureTime';
@@ -45,7 +45,11 @@ export default function TeacherLectureList(props: Props) {
   const [page, setPage] = useState(1);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [expanded, setExpanded] = useState<number | null>(null);
-  const [menu, setMenu] = useState<{ id: number; above: boolean } | null>(null);
+  const [menu, setMenu] = useState<{
+    id: number;
+    status: Lecture['status'];
+    above: boolean;
+  } | null>(null);
   const [host, setHost] = useState<HTMLElement | null>(null);
   // The standalone demo mounts the catalog without the application header.
   const attach = useCallback((element: HTMLElement | null) => {
@@ -53,6 +57,17 @@ export default function TeacherLectureList(props: Props) {
   }, []);
   const filterToggle = useRef<HTMLButtonElement>(null);
   const menuButton = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    if (menu || !menuButton.current) return;
+    // A refresh can remove the focused menu item before the next key press.
+    const trigger = menuButton.current;
+    if (
+      document.activeElement === document.body ||
+      trigger.parentElement?.contains(document.activeElement)
+    )
+      trigger.focus({ preventScroll: true });
+    menuButton.current = null;
+  }, [menu]);
   useEffect(() => {
     if (!menu) return;
     const dismiss = (e: PointerEvent) => {
@@ -130,6 +145,17 @@ export default function TeacherLectureList(props: Props) {
   const pages = Math.max(1, Math.ceil(rows.length / pageSize));
   const current = Math.min(page, pages);
   const offset = (current - 1) * pageSize;
+  const pageRows = rows.slice(offset, offset + pageSize);
+  // Never reuse an open action menu for a different set of actions after polling.
+  if (
+    menu &&
+    !pageRows.some(({ lecture }) => lecture.id === menu.id && lecture.status === menu.status)
+  )
+    setMenu(null);
+  const offPageLecture =
+    props.activeId !== null && !pageRows.some(({ lecture }) => lecture.id === props.activeId)
+      ? props.lectures.find((lecture) => lecture.id === props.activeId)
+      : undefined;
   const firstPage = Math.max(1, Math.min(current - 3, pages - 6));
   const turn = (n: number) => {
     setPage(n);
@@ -200,6 +226,14 @@ export default function TeacherLectureList(props: Props) {
           Создать лекцию
         </button>
       </header>
+      {offPageLecture && (
+        <section className="catalog-session" aria-label="Активная лекция">
+          <strong>Активная лекция · {offPageLecture.subject_name}</strong>
+          <button className="btn primary" onClick={() => props.onOpen(offPageLecture)}>
+            Вернуться
+          </button>
+        </section>
+      )}
       {props.error && (
         <p role="alert">
           {props.error}{' '}
@@ -351,7 +385,7 @@ export default function TeacherLectureList(props: Props) {
           <span className="catalog-room">Аудитория</span>
           <span>Статус</span>
         </div>
-        {!rows.length && !props.error && (
+        {!rows.length && !props.error ? (
           <p className="catalog-empty" role="status">
             {props.loading
               ? 'Загрузка лекций…'
@@ -360,10 +394,8 @@ export default function TeacherLectureList(props: Props) {
                 : 'Лекций пока нет'}{' '}
             {props.lectures.length > 0 && <button onClick={reset}>Сбросить фильтры</button>}
           </p>
-        )}
-        {rows
-          .slice(offset, offset + pageSize)
-          .map(({ lecture, zone, date, today, fullDate, start }) => {
+        ) : (
+          pageRows.map(({ lecture, zone, date, today, fullDate, start }) => {
             const active = expanded === lecture.id;
             const toggle = () => setExpanded(active ? null : lecture.id);
             const running = lecture.status === 'running',
@@ -447,8 +479,13 @@ export default function TeacherLectureList(props: Props) {
                   <span className={'catalog-status ' + lecture.status}>
                     {syncing ? 'Обновляем статус…' : lectureStatus[lecture.status]}
                   </span>
-                  {done ? (
+                  {props.activeId === lecture.id ? (
+                    <button className="btn primary catalog-action" onClick={open}>
+                      Вернуться
+                    </button>
+                  ) : done ? (
                     <button
+                      key="journal"
                       className="catalog-action"
                       aria-haspopup="dialog"
                       onClick={(e) => {
@@ -461,12 +498,9 @@ export default function TeacherLectureList(props: Props) {
                       </svg>
                       Журнал
                     </button>
-                  ) : props.busy && props.activeId === lecture.id ? (
-                    <button className="btn primary catalog-action" onClick={open}>
-                      Вернуться
-                    </button>
                   ) : (
                     <button
+                      key={lecture.status}
                       className={'btn catalog-action ' + (running ? 'primary' : 'catalog-start')}
                       disabled={blocked}
                       onClick={startLecture}
@@ -500,6 +534,7 @@ export default function TeacherLectureList(props: Props) {
                             ? null
                             : {
                                 id: lecture.id,
+                                status: lecture.status,
                                 above: window.innerHeight - bounds.bottom < 240 && bounds.top > 270,
                               }
                         );
@@ -521,7 +556,7 @@ export default function TeacherLectureList(props: Props) {
                         Открыть
                       </button>
                       {done ? (
-                        <button disabled={blocked} onClick={startLecture}>
+                        <button key="restart" disabled={blocked} onClick={startLecture}>
                           Запустить повторно
                         </button>
                       ) : (
@@ -558,7 +593,8 @@ export default function TeacherLectureList(props: Props) {
                 </div>
               </article>
             );
-          })}
+          })
+        )}
         {!!rows.length && (
           <nav aria-label="Страницы списка лекций" className="catalog-pages">
             <span aria-live="polite">

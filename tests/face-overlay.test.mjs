@@ -1875,6 +1875,109 @@ test('teacher catalog opens period analytics or the selected journal without sta
   assert.equal(list.find(node => node.props.className === 'lecture-delete').disabled, true)
 })
 
+test('teacher catalog closes the journal menu when a refreshed lecture is completed', t => {
+  const lecture = {
+    id: 8, subject_id: 1, subject_name: 'Физика', date: '2025-01-01T10:00:00Z',
+    status: 'running', group_ids: [], department_codes: [],
+  }
+  const starts = []
+  const props = { lectures: [lecture], onStart: (item, intent) => starts.push([item.id, intent.action]) }
+  const list = renderComponent('../src/components/TeacherLectureList.tsx',
+    { '../types': { lectureStatus: {} } }, props)
+  t.after(() => list.unmount())
+  const trigger = () => list.find(node => node.props['aria-label'] === 'Другие действия')
+  const menu = () => list.find(node => node.props.className?.startsWith('catalog-menu'))
+  const open = () => {
+    trigger().onClick({ currentTarget: { focus() {}, getBoundingClientRect: () => ({ top: 100, bottom: 130 }) } })
+    list.flush()
+    assert.equal(trigger()['aria-expanded'], true)
+    assert.equal(menu().hidden, false)
+  }
+  const refresh = status => {
+    props.lectures = [{ ...lecture, status }]
+    list.renderOnly()
+    list.flush()
+  }
+  open()
+  refresh('running')
+  assert.equal(trigger()['aria-expanded'], true)
+  assert.equal(menu().hidden, false)
+  assert.ok(list.find(node => node.type === 'button' && node.props.children === 'Журнал'))
+  refresh('completed')
+  assert.equal(trigger()['aria-expanded'], false)
+  assert.ok(!menu() || menu().hidden)
+  assert.deepEqual(starts, [])
+  open()
+  const restart = list.find(node => node.type === 'button' && node.props.children === 'Запустить повторно')
+  assert.ok(restart && !restart.disabled)
+  restart.onClick()
+  assert.deepEqual(starts, [[8, 'create']])
+})
+
+for (const from of ['upcoming', 'second page']) {
+  test(`teacher catalog keeps the active lecture reachable after launch from ${from}`, async t => {
+    const { view, lectures, states, events, settle, back, button } = await lectureActions(t)
+    const count = from === 'upcoming' ? 1 : 8
+    lectures.length = 0
+    for (let id = 2; id <= count + 1; id++) {
+      lectures.push({
+        id, subject_id: 1, subject_name: 'Физика', status: 'scheduled', duration_minutes: 90,
+        date: new Date(Date.now() + id * 86400000).toISOString(), group_ids: [], department_codes: [],
+      })
+    }
+    const target = lectures.at(-1)
+    states.set(target.id, 'none')
+    const catalog = () => view.find(node => node.type === 'TeacherLectureList')
+    const props = { ...catalog() }
+    const list = renderComponent('../src/components/TeacherLectureList.tsx',
+      { '../types': { lectureStatus: { running: 'Идёт' } } }, props)
+    t.after(() => list.unmount())
+    // Keep the mounted list's tab and page while the workspace is open.
+    const syncList = () => {
+      Object.assign(props, catalog())
+      list.renderOnly()
+      list.flush()
+    }
+    const action = text => list.find(node => node.type === 'button' && node.props.children === text)
+    const active = () => list.find(node => node.props['aria-label'] === 'Активная лекция')
+    if (from === 'upcoming') action('Предстоящие').onClick()
+    else list.find(node => node.props['aria-label'] === 'Следующая страница').onClick()
+    list.flush()
+    assert.equal(list.find(node => node.type === 'article')['data-lecture-id'], target.id)
+    action('Запустить').onClick()
+    await settle()
+    syncList()
+    assert.equal(props.hidden, true)
+    assert.equal(events.streams, 1)
+    states.set(target.id, 'running')
+    target.status = 'running'
+    back()
+    await settle()
+    syncList()
+    assert.equal(props.hidden, false)
+    assert.equal(events.releases, 0)
+    assert.ok(active())
+    const resume = action('Вернуться')
+    assert.ok(resume && !resume.disabled)
+    resume.onClick()
+    await settle()
+    assert.equal(catalog().hidden, true)
+    assert.deepEqual(events.starts, [[target.id, null]])
+    assert.equal(events.streams, 1)
+    assert.equal(view.camera().getRunId(), runB)
+    assert.equal(button('Остановить лекцию').disabled, false)
+    await button('Остановить лекцию').onClick()
+    await settle()
+    assert.deepEqual(events.ends, [[target.id, runB]])
+    target.status = 'completed'
+    back()
+    await settle()
+    syncList()
+    assert.equal(active(), undefined)
+    assert.equal(action('Вернуться'), undefined)
+  })
+}
+
 for (const state of ['none', 'completed']) {
   test(`catalog join never creates a run when the fresh state is ${state}`, async t => {
     const { states, card, settle, events, view, button } = await lectureActions(t)

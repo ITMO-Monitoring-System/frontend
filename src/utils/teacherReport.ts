@@ -214,6 +214,20 @@ export type Filters = {
 };
 export const clearFilters: Filters = { group: '', isu: '', query: '', status: '', assessment: '' };
 
+export function journalFilters(
+  { group, isu, query }: Filters,
+  source: 'matrix' | 'table',
+  item?: AttendanceRow
+) {
+  // Only a matrix column opens the whole group. A lecture row keeps the current selection.
+  if (!item) return source === 'matrix' ? { group, isu: '', query: '' } : { group, isu, query };
+  return {
+    group: group || (source === 'table' ? item.group_code : ''),
+    isu: item.isu,
+    query: '',
+  };
+}
+
 export function scopeOptions(report: TeacherReport, lectureId: number, { group, isu }: Filters) {
   const selected = report.lectures.find((l) => l.lecture_id === lectureId);
   const groups = [

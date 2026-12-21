@@ -27,6 +27,7 @@ import {
   defaultConfig,
   filterReport,
   initialPeriod,
+  journalFilters,
   periodBounds,
   reportParams,
   validReport,
@@ -951,10 +952,11 @@ function TeacherAnalytics({
                       journalId: id,
                       scope: 'lecture',
                       status: '',
-                      isu: item?.isu ?? '',
-                      query: '',
-                      group:
-                        group || (selection.view === 'details' ? (item?.group_code ?? '') : ''),
+                      ...journalFilters(
+                        filters,
+                        selection.view === 'summary' ? 'matrix' : 'table',
+                        item
+                      ),
                     },
                     focus
                   )
